@@ -113,6 +113,14 @@ def test_nothing_traded_is_no_rows_not_a_row_of_zeros():
     assert out['total']['30d']['fills'] == 0
 
 
+def _earlier_today(now):
+    """A moment ten minutes ago - unless that is before the BROKER's
+    midnight, then a second after it: 'today' on the broker's own day,
+    at whatever hour the test runs (it failed for ten minutes a day)."""
+    broker = now + OFFSET
+    midnight = broker - broker % 86400
+    return max(now - 600, midnight - OFFSET + 1)
+
 # -- the Analysis page --------------------------------------------------------
 
 def test_the_analysis_page_carries_the_notional(tmp_path):
@@ -122,7 +130,8 @@ def test_the_analysis_page_carries_the_notional(tmp_path):
     store.record_fills('CFI', [{
         'inst_type': 'DEAL', 'deal_id': '501', 'symbol': 'USOIL_F7',
         'side': 'buy', 'pos_side': 'open', 'fill_qty': 2.0,
-        'fill_price': 61.5, 'filled_at': int((now - 600 + OFFSET) * 1000),
+        'fill_price': 61.5, 'filled_at': int((_earlier_today(now) + OFFSET)
+                                             * 1000),
         'server_offset_sec': OFFSET, 'is_bot': True}],
         resolve=lambda account, symbol: ('USOIL_F7|UKOIL_F7', 'A'))
     status = tmp_path / 'status.json'

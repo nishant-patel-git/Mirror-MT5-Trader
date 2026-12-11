@@ -323,7 +323,7 @@ class AlgoDesk:
                          'signal'):
                 setattr(run, name, getattr(was, name))
             run.signal.params = run.params
-        params = algo_module.clean_params(getattr(pair, 'algo_params', None))
+        params = algo_module.params_for(pair)
         if params != run.params:
             # A new threshold is the same series read differently: the
             # band stays, the rules change on this pass.
@@ -550,12 +550,12 @@ class AlgoDesk:
     @staticmethod
     def _signature(pair):
         """What makes a candle series: its size, its length, its beta."""
-        params = algo_module.clean_params(getattr(pair, 'algo_params', None))
+        params = algo_module.params_for(pair)
         return (params['timeframe_min'], params['length'],
                 float(pair.hedge_ratio or 1.0))
 
     def _new_run(self, pair):
-        params = algo_module.clean_params(getattr(pair, 'algo_params', None))
+        params = algo_module.params_for(pair)
         anchor = bands.round_offset(self.offset_for(pair.account_a)) or 0.0
         run = _Run(self._signature(pair), params, anchor, self.clock())
         if self.store is not None:
@@ -605,7 +605,7 @@ class AlgoDesk:
     def history(self, pair, days):
         """`days` of closed spread candles from MT5, for a backtest —
         built exactly as the live band's history is. (rows, why not)."""
-        params = algo_module.clean_params(getattr(pair, 'algo_params', None))
+        params = algo_module.params_for(pair)
         anchor = bands.round_offset(self.offset_for(pair.account_a)) or 0.0
         run = _Run(self._signature(pair), params, anchor, self.clock())
         per_day = int(round(1440.0 / params['timeframe_min']))

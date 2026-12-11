@@ -392,6 +392,17 @@
         </div>
         <!-- One box per side, each labelled and tinted with the side
              it sends. The keypad sets both; type in one to differ. -->
+        <!-- WHAT THE QTY IS IN. Spreads, as it always was, or MONEY: the
+             margin the trade ties up, or its notional value. Money is
+             turned into spreads at the click, from MT5's own figures,
+             rounded down - and refused, never guessed, when it cannot
+             be. The order itself is sent in spreads, as before. -->
+        <label class="inline-field qty-unit-row" title="What the Qty boxes and the keypad are in. Spreads: 1 = this ladder's Lots A / Lots B. $ margin: the total margin both legs tie up, as the MT5 terminals price it for that direction. $ notional: both legs' lots x contract size x price. Money is turned into spreads when you click, rounded down."><span>Qty in</span>
+          <select class="qty-unit">
+            <option value="spreads">spreads</option>
+            <option value="margin">$ margin</option>
+            <option value="notional">$ notional</option>
+          </select></label>
         <label class="inline-field qty-row"><span class="qty-buy">Qty BUY</span>
           <input class="armed qty-box buy" type="number" min="0.01" step="0.01"
                  title="The size a BUY sends. The keypad sets both sides; type here to buy a different size from the one you sell."></label>
@@ -662,6 +673,10 @@
           <label class="lsf" title="One Algo trade, in spreads: 1 = this ladder&#8217;s Leg A lots / Leg B lots. Its own number — the keypad does not change it.">
             <span>Algo qty</span>
             <input class="ls-az-qty" type="number" min="0.01" step="0.01"></label>
+          <label class="lsf" title="Size the Algo by MONEY instead: the total margin one Algo trade may tie up, both legs, as the MT5 terminals price it. The spreads are worked out from it on every poll, rounded down so a trade never ties up more; the entry waits while MT5 has not priced the margin. 0 = off: the Algo trades Algo qty.">
+            <span>Algo margin $</span>
+            <input class="ls-az-margin" type="number" min="0" step="100"
+                   placeholder="0 = off"></label>
           <label class="lsf" title="Entries stop for the rest of the day after this many Algo trades. 0 = no limit.">
             <span>Max trades/day</span>
             <input class="ls-az-maxtrades" type="number" min="0" step="1"></label>

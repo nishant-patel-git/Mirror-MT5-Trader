@@ -1273,7 +1273,7 @@ class Coordinator:
         held = self._bands.get(pair.key)
         if held is not None and held[0] == signature:
             return held[1]
-        params = algo_module.clean_params(getattr(pair, 'algo_params', None))
+        params = algo_module.params_for(pair)
         anchor = bands.round_offset(self._offset_of(pair.account_a)) or 0.0
         candles = bands.SpreadCandles(params['timeframe_min'] * 60.0,
                                       params['length'], anchor)
@@ -1482,7 +1482,8 @@ class Coordinator:
             return []
         live = self._signal_store().setdefault(pair.key, [])
         shadow = self._shadow_for(pair, now)
-        params = algo_module.clean_params(getattr(pair, 'algo_params', None))
+        self._size_algo(pair)
+        params = algo_module.params_for(pair)
         shadow.retune(params)
         # ONE BAND. The running Algo's own candles when it is on, so the
         # journal and the desk read the same z; the analysis band when it
@@ -1746,6 +1747,7 @@ class Coordinator:
         if not self.algos.is_on(pair.key):
             return None
         try:
+            self._size_algo(pair)
             rows = self._algo_positions(pair, md)
             if self.algos.mode(pair.key) != algo_module.LIVE:
                 # SIGNALS: the trader's fills on one side are ONE
@@ -1828,7 +1830,7 @@ class Coordinator:
         the break-even and take-profit the Exit panel shows for it."""
         ladder_settings = pair.exit_settings(self.config.settings)
         nights = float(ladder_settings.get('BREAK_EVEN_NIGHTS', 0.0) or 0.0)
-        ladder_params = algo_module.clean_params(pair.algo_params)
+        ladder_params = algo_module.params_for(pair)
         rows = []
         for position in self.book.positions(pair.key):
             params = algo_module.for_side(ladder_params, position.side)
@@ -1906,7 +1908,7 @@ class Coordinator:
         then FROZEN on the position and saved. None until it can be
         read - never a guess."""
         if position.entry_atr is None:
-            params = algo_module.clean_params(pair.algo_params)
+            params = algo_module.params_for(pair)
             value = self.algos.atr(pair.key, params['atr_period'])
             if value:
                 position.entry_atr = float(value)
@@ -1986,7 +1988,7 @@ class Coordinator:
                                      'reason': answer.get('reason')}
                 continue
             pair = self.config.pairs[key]
-            params = algo_module.clean_params(pair.algo_params)
+            params = algo_module.params_for(pair)
             units = (self._algo_cost(pair).get('k') or 0.0) \
                 * params['algo_qty']
             offset = self._offset_of(pair.account_a)
@@ -2067,7 +2069,7 @@ class Coordinator:
         held = cache.get((pair_key, timeframe_min))
         if held and now - held[0] < self.CHART_HISTORY_SEC:
             return self._history_summary(held[1])
-        params = algo_module.clean_params(pair.algo_params)
+        params = algo_module.params_for(pair)
         sub_min, per = frame
         count = (self.CHART_CANDLES + params['length'] * 5) * per
         leg_a = self.legs.get(pair.account_a)
@@ -2138,7 +2140,7 @@ class Coordinator:
         if pair is None:
             return {'ok': False, 'reason': f'no pair {pair_key}'}
         days = max(1, min(int(days or 5), 30))
-        params = algo_module.clean_params(pair.algo_params)
+        params = algo_module.params_for(pair)
         rows, note = self.algos.history(pair, days)
         if not rows:
             return {'ok': False, 'reason': note or 'no history from MT5'}
@@ -2195,7 +2197,7 @@ class Coordinator:
         never 0, which would put the stop AT break-even. `params` are a
         side's own (`algo.for_side`); None is the ladder's."""
         if params is None:
-            params = algo_module.clean_params(pair.algo_params)
+            params = algo_module.params_for(pair)
         if not params['stop_loss_on'] or not params['stop_loss_pct']:
             return None
         if margin is None:
@@ -2223,12 +2225,43 @@ class Coordinator:
         # order was sent — refused inside the program, every time, with
         # nothing on the screen but an Algo that never traded.
         size = None
-        if md is not None:
-            qty = algo_module.clean_params(pair.algo_params)['algo_qty']
+        if algo_module.clean_params(pair.algo_params)['algo_margin'] > 0 \
+                and getattr(pair, 'algo_size_reason', None):
+            # SIZED BY MARGIN and the size could not be worked out: the
+            # entry waits, saying why - never sent on a guessed size.
+            size = pair.algo_size_reason
+        elif md is not None:
+            qty = algo_module.params_for(pair)['algo_qty']
             size = (self.executor.size(pair, md, qty) or {}).get('reason')
         return {'health': health, 'cutoff_min': cutoff_min, 'day': day,
                 'cost': self._algo_cost(pair), 'size': size,
                 'session': session, 'levels': self._levels_gate(pair, md)}
+
+    def _size_algo(self, pair):
+        """Work out the Algo's trade size from MONEY, when it is sized by
+        margin: Algo margin $ over what MT5 says one spread ties up, in
+        the DEARER of the two directions, so a trade in either tie up no
+        more than was set. Rounded down to 0.01 spread. Kept on the pair
+        for this poll (`algo_sized_qty`, `algo_size_reason`); off, both
+        are cleared and the Algo trades Algo qty as it always has."""
+        params = algo_module.clean_params(pair.algo_params)
+        pair.algo_sized_qty = None
+        pair.algo_size_reason = None
+        pair.algo_size_per_spread = None
+        if params['algo_margin'] <= 0:
+            return None
+        per = []
+        for side in ('BUY', 'SELL'):
+            money = (self.margin_detail(pair, side) or {}).get('money')
+            if not money:
+                per = None
+                break
+            per.append(float(money))
+        per_spread = max(per) if per else None
+        pair.algo_size_per_spread = per_spread
+        pair.algo_sized_qty, pair.algo_size_reason = \
+            algo_module.size_by_margin(params['algo_margin'], per_spread)
+        return pair.algo_sized_qty
 
     def _levels_gate(self, pair, md, atr_for=None):
         """The levels check for an entry, per SIDE when the sides have
@@ -2251,7 +2284,7 @@ class Coordinator:
         second). Exits are never held by this. `side` reads that side's
         own exits; None is the ladder's.
         """
-        params = algo_module.clean_params(pair.algo_params)
+        params = algo_module.params_for(pair)
         if side is not None:
             params = algo_module.for_side(params, side)
         atr = None
@@ -2290,7 +2323,7 @@ class Coordinator:
         from the live touches by the filters themselves.
         """
         settings = pair.exit_settings(self.config.settings)
-        qty = algo_module.clean_params(pair.algo_params)['algo_qty']
+        qty = algo_module.params_for(pair)['algo_qty']
         allowance = settings.get('SLIPPAGE_ALLOWANCE')
         return {'k': sizing.spread_units(
                     pair.clip_lots_b, (pair.meta_b or {}).get('contract_size')),
@@ -3679,6 +3712,21 @@ class Coordinator:
                     if getattr(p, 'source', MANUAL) == ALGO_SOURCE
                     and p.position_id not in self.algos.owned(key)],
                 'algo_params': algo_module.clean_params(pair.algo_params),
+                # The Algo's size AS IT WILL BE SENT, and how it was got:
+                # Algo qty, or Algo margin $ over MT5's margin a spread.
+                'algo_size': {
+                    'qty': algo_module.params_for(pair)['algo_qty'],
+                    'margin': algo_module.clean_params(
+                        pair.algo_params)['algo_margin'],
+                    'per_spread': getattr(pair, 'algo_size_per_spread',
+                                          None),
+                    'reason': getattr(pair, 'algo_size_reason', None)},
+                # What MT5 says ONE spread ties up in each direction -
+                # the ladder's $ margin keypad divides by these.
+                'margin_per_spread_buy': (self.margin_detail(pair, 'BUY')
+                                          or {}).get('money'),
+                'margin_per_spread_sell': (self.margin_detail(pair, 'SELL')
+                                           or {}).get('money'),
                 'algo_window': pair.algo_window,
                 'algo_block': self.algo_block(pair, md, row_exit),
                 'show_fair_window': pair.algo_window,   # the old name

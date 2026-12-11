@@ -2556,3 +2556,9 @@ td.bid.ticked, td.ask.ticked { animation: size-tick 320ms ease-out; }
 /* The Analysis journal's Trade no, and the round-trip cost tally. */
 .monitor td.an-no { font-weight: 600; color: #16324f; }
 .an-cost-tally { margin: 6px 0 14px; font-size: 12px; }
+
+/* The Qty in money: the unit switch, and the money under BUY / SELL. */
+.rail .qty-unit-row { font-size: 11px; }
+.rail .qty-unit-row select { font-size: 11px; }
+.rail .buy-touch .qty-money, .rail .sell-touch .qty-money {
+  display: block; font-size: 10px; font-weight: 400; opacity: .9; }
