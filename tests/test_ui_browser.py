@@ -7249,3 +7249,111 @@ def test_nothing_typed_the_capital_box_shows_the_account_balance(page):
     finally:
         page.evaluate("""() => { const s = window.MT5Trader.state;
             s.analysis = null; s.monitorTab = 'positions'; }""")
+
+
+# -- the Qty in money ----------------------------------------------------------
+
+def _qty_unit(page, unit):
+    page.select_option('.ladder .qty-unit', unit)
+    page.wait_for_function(
+        "u => window.MT5Trader.qtyUnit(Object.keys("
+        "window.MT5Trader.state.snapshot.pairs)[0]) === u", arg=unit,
+        timeout=WAIT)
+
+
+def _keypad_text(page):
+    return [t.strip() for t in page.locator(
+        '.ladder .keypad .qty:not(.clr)').all_text_contents()]
+
+
+def test_the_qty_can_be_typed_in_margin_dollars(page):
+    """$ margin: the keypad is 1K ... 100K, and a click sends the
+    SPREADS that money buys on MT5's own margin for THAT direction,
+    rounded down - $5,000 is 2.5 spreads to buy, 2 to sell."""
+    open_ladder(page)
+    publisher = page.paths['publisher']
+    try:
+        publisher.pair_extra = {'margin_per_spread_buy': 2000.0,
+                                'margin_per_spread_sell': 2500.0}
+        publisher.publish()
+        _qty_unit(page, 'margin')
+        assert _keypad_text(page) == ['1K', '5K', '10K', '50K', '100K']
+        page.click('.ladder .keypad .qty:has-text("5K")')
+        page.wait_for_function(
+            "() => document.querySelector('.ladder .buy-touch').textContent"
+            ".startsWith('BUY 2.5')", timeout=WAIT)
+        buy = page.text_content('.ladder .buy-touch')
+        assert 'margin' in buy and '5,000' in buy
+        assert page.text_content('.ladder .sell-touch').startswith('SELL 2')
+        before = command_count(page)
+        page.click('.ladder .buy-touch')
+        assert wait_for_commands(page, before + 1) == before + 1
+        assert last_command(page)['payload']['quantity'] == 2.5
+        page.click('.ladder .sell-touch')
+        assert wait_for_commands(page, before + 2) == before + 2
+        assert last_command(page)['payload']['quantity'] == 2.0
+        assert page.errors == []
+    finally:
+        _qty_unit(page, 'spreads')
+        publisher.pair_extra = {}
+        publisher.publish()
+
+
+def test_CONTROL_in_spreads_the_keypad_is_what_it_always_was(page):
+    open_ladder(page)
+    _qty_unit(page, 'spreads')
+    assert _keypad_text(page) == ['1', '5', '10', '50', '100']
+    page.click('.ladder .keypad .qty[data-qty="5"]')
+    before = command_count(page)
+    page.click('.ladder .buy-touch')
+    assert wait_for_commands(page, before + 1) == before + 1
+    assert last_command(page)['payload']['quantity'] == 5
+    page.click('.ladder .keypad .qty.clr')
+
+
+def test_unpriced_margin_is_refused_never_sent_at_another_size(page):
+    """MT5 has not priced the margin: the click is REFUSED in words -
+    not sent at the ladder's default, which is a different size."""
+    open_ladder(page)
+    publisher = page.paths['publisher']
+    try:
+        publisher.pair_extra = {'margin_per_spread_buy': None,
+                                'margin_per_spread_sell': None}
+        publisher.publish()
+        _qty_unit(page, 'margin')
+        page.click('.ladder .keypad .qty:has-text("5K")')
+        page.wait_for_function(
+            "() => document.querySelector('.ladder .buy-touch').textContent"
+            ".includes('no size')", timeout=WAIT)
+        before = command_count(page)
+        page.click('.ladder .buy-touch')
+        page.wait_for_timeout(300)
+        assert command_count(page) == before                 # nothing sent
+        assert 'not priced the margin' in page.text_content('#toasts')
+        # Control: priced, the same click goes.
+        publisher.pair_extra = {'margin_per_spread_buy': 2000.0,
+                                'margin_per_spread_sell': 2500.0}
+        publisher.publish()
+        page.wait_for_function(
+            "() => document.querySelector('.ladder .buy-touch').textContent"
+            ".startsWith('BUY 2.5')", timeout=WAIT)
+        page.click('.ladder .buy-touch')
+        assert wait_for_commands(page, before + 1) == before + 1
+        assert last_command(page)['payload']['quantity'] == 2.5
+    finally:
+        _qty_unit(page, 'spreads')
+        publisher.pair_extra = {}
+        publisher.publish()
+
+
+def test_notional_dollars_are_both_legs_lots_contract_and_price(page):
+    out = page.evaluate("""() => window.MT5Trader.moneyToSpreads(
+        {contract_a: 1000, contract_b: 1000, clip_lots_a: 1,
+         clip_lots_b: 1, market: {leg_a_mid: 60, leg_b_mid: 66}},
+        'BUY', 1000000, 'notional')""")
+    # One spread = 1,000 x 60 + 1,000 x 66 = $126,000: $1M is 7.93.
+    assert out['per'] == 126000 and out['spreads'] == 7.93
+    none = page.evaluate("""() => window.MT5Trader.moneyToSpreads(
+        {contract_a: 1000, contract_b: 1000, market: {}},
+        'BUY', 1000000, 'notional')""")
+    assert 'not known' in none['reason']

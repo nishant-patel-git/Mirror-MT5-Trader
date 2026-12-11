@@ -197,6 +197,12 @@ DEFAULT_PARAMS = {
     #: Leg A lots / Leg B lots). Its own number, so a trader changing the
     #: keypad cannot resize the Algo by accident.
     'algo_qty': 1.0,
+    #: ...or sized by MONEY: the total margin one Algo trade may tie up,
+    #: both legs, as MT5 prices it. 0 = off: the trade is Algo qty
+    #: spreads. Above 0, the engine works out the spreads from MT5's own
+    #: margin on every poll (`params_for`), rounded DOWN, and the entry
+    #: waits while that margin is not priced - never a guessed size.
+    'algo_margin': 0.0,
     # The day's limits. Any one of them stops ENTRIES for the rest of
     # the broker's day, and says which; exits always carry on. 0 = off.
     'max_trades_day': 10,
@@ -341,6 +347,8 @@ def clean_params(raw):
         out['trend_lookback_min'] = DEFAULT_PARAMS['trend_lookback_min']
     if out['algo_qty'] <= 0:
         out['algo_qty'] = DEFAULT_PARAMS['algo_qty']
+    if out['algo_margin'] < 0:
+        out['algo_margin'] = 0.0
     out['atr_period'] = max(2, out['atr_period'])
     for key in ('atr_stop_mult', 'atr_target_mult'):
         if out[key] <= 0:
@@ -385,6 +393,9 @@ def check_params(raw):
             problems.append('entry z must be above 0')
         elif key == 'algo_qty' and number <= 0:
             problems.append('Algo qty must be above 0')
+        elif key == 'algo_margin' and number < 0:
+            problems.append('Algo margin cannot be below 0 - 0 sizes the '
+                            'Algo by Algo qty')
         elif key == 'reentry_back' and number <= 0:
             problems.append('re-entry must be above 0 — how far back '
                             'inside the band, in z')
@@ -433,6 +444,44 @@ def reentry_window(p):
     back_at = p['entry_z'] - p['reentry_back']
     return back_at, back_at * (1.0 - p['reentry_window_pct'] / 100.0)
 
+
+#: The finest size the Algo is sized to: the Qty box's own step.
+SIZE_STEP = 0.01
+
+
+def size_by_margin(margin, per_spread):
+    """(spreads, reason): how many spreads `margin` dollars of margin
+    buys at `per_spread` dollars a spread, rounded DOWN to SIZE_STEP so
+    the trade never ties up more than was set. Arithmetic only.
+    `reason` says why there is no size; spreads is then None."""
+    if not per_spread or per_spread <= 0:
+        return None, ('the margin for one spread is not priced by MT5 yet '
+                      '- no size until it is')
+    spreads = math.floor(float(margin) / float(per_spread) / SIZE_STEP
+                         + 1e-9) * SIZE_STEP
+    spreads = round(spreads, 2)
+    if spreads < SIZE_STEP:
+        return None, (f'${float(margin):,.0f} of margin is under one '
+                      f'{SIZE_STEP:g} spread (one spread ties up '
+                      f'${float(per_spread):,.2f})')
+    return spreads, None
+
+
+def params_for(pair):
+    """A ladder's Algo settings, with its trade size AS IT WILL BE SENT.
+
+    Algo margin off: exactly `clean_params(pair.algo_params)`. On: Algo
+    qty is the spreads the engine worked out from MT5's margin this poll
+    (`pair.algo_sized_qty`), so the filters, the order, the alerts and
+    the journal all read one number. Not worked out (yet), the typed
+    Algo qty stands in for the arithmetic, and the entry is held by the
+    size gate - see `Coordinator._size_algo`."""
+    params = clean_params(getattr(pair, 'algo_params', None))
+    if params['algo_margin'] > 0:
+        sized = getattr(pair, 'algo_sized_qty', None)
+        if sized:
+            params['algo_qty'] = sized
+    return params
 
 class AlgoSignal:
     """One ladder's Algo: it watches, decides, and says so.

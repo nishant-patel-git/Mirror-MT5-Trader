@@ -30,6 +30,10 @@
     // offer 5 can type each one, and the box each size sits in is
     // beside the button that will send it.
     armed: {},
+    // pair key -> what the Qty boxes are in: 'spreads' (the default,
+    // as always), 'margin' or 'notional' dollars. Per ladder, and kept
+    // in this browser.
+    qtyUnit: readQtyUnits(),
     locked: {},          // pair key -> scroll is locked
     scrolledAt: {},      // pair key -> when the TRADER last scrolled it
     busyAt: {},          // pair key -> when the trader last TOUCHED it
@@ -1850,6 +1854,11 @@
       setArmed(key, 'sell', size);
       render();
     });
+    node.querySelector('.qty-unit').addEventListener('change', function (e) {
+      setQtyUnit(key, e.target.value);
+      e.target.blur();
+      render();
+    });
     node.querySelector('.buy-touch').addEventListener('click', function () {
       atTouch(key, 'BUY');
     });
@@ -1933,6 +1942,112 @@
       });
   }
 
+  // -- the Qty in money --------------------------------------------------
+  //
+  // A ladder's Qty can be typed in dollars of MARGIN (what both legs tie
+  // up, as the MT5 terminals price it for that direction) or of NOTIONAL
+  // (both legs' lots x contract size x price). It is turned into spreads
+  // at the click, ROUNDED DOWN to 0.01 so the trade never ties up more
+  // than was typed, and the order goes out in spreads exactly as before.
+  // A dollar amount that cannot be turned into spreads is REFUSED, in
+  // words - it never falls back to some other size.
+
+  var QTY_UNIT_KEY = 'mt5trader.qtyUnit';
+  var QTY_STEP = 0.01;
+
+  function readQtyUnits() {
+    try {
+      return JSON.parse(window.localStorage.getItem(QTY_UNIT_KEY) || '{}')
+        || {};
+    } catch (e) { return {}; }
+  }
+
+  function qtyUnit(key) {
+    var unit = (state.qtyUnit || {})[key];
+    return unit === 'margin' || unit === 'notional' ? unit : 'spreads';
+  }
+
+  function setQtyUnit(key, unit) {
+    state.qtyUnit[key] = unit;
+    try {
+      window.localStorage.setItem(QTY_UNIT_KEY, JSON.stringify(state.qtyUnit));
+    } catch (e) { /* a private window: per page, then */ }
+    // What was armed was in the OLD unit: never read it in the new one.
+    setArmed(key, 'buy', '');
+    setArmed(key, 'sell', '');
+  }
+
+  function perSpread(pair, side, unit) {
+    /* Dollars ONE spread is, in `unit`, for a click on `side`. None
+     * when it is not known yet - never a guess. */
+    if (unit === 'margin') {
+      var m = side === 'SELL' ? pair.margin_per_spread_sell
+        : pair.margin_per_spread_buy;
+      return m ? Number(m) : null;
+    }
+    var mk = pair.market || {};
+    if (!pair.contract_a || !pair.contract_b || !mk.leg_a_mid ||
+        !mk.leg_b_mid) { return null; }
+    return (pair.clip_lots_a || 1) * pair.contract_a * mk.leg_a_mid +
+      (pair.clip_lots_b || 1) * pair.contract_b * mk.leg_b_mid;
+  }
+
+  function moneyToSpreads(pair, side, amount, unit) {
+    /* {spreads, per} or {reason}: `amount` dollars of `unit`, as spreads
+     * for a click on `side`, rounded down to 0.01. */
+    var per = perSpread(pair, side, unit);
+    var words = unit === 'margin' ? 'margin' : 'notional value';
+    if (!per) {
+      return {reason: unit === 'margin'
+        ? 'MT5 has not priced the margin for one spread of this ladder ' +
+          'yet - no size until it has (are both terminals connected?)'
+        : 'the notional value of one spread is not known yet - it needs ' +
+          'both legs\u2019 prices and contract sizes'};
+    }
+    var spreads = Math.floor(amount / per / QTY_STEP + 1e-9) * QTY_STEP;
+    spreads = Math.round(spreads * 100) / 100;
+    if (spreads < QTY_STEP) {
+      return {reason: money(amount) + ' of ' + words + ' is under one ' +
+        QTY_STEP + ' spread - one spread is ' + money(per) + ' of ' + words};
+    }
+    return {spreads: spreads, per: per};
+  }
+
+  //: The keypad, per Qty unit: spreads, or thousands of dollars.
+  var KEYPAD = {spreads: [[1, '1'], [5, '5'], [10, '10'], [50, '50'],
+                          [100, '100']],
+                money: [[1000, '1K'], [5000, '5K'], [10000, '10K'],
+                        [50000, '50K'], [100000, '100K']]};
+
+  function keypadFor(key, row, node, cap) {
+    /* THE KEYPAD OFFERS ONLY WHAT CAN BE TRADED - in the ladder's Qty
+     * unit. A ladder whose broker caps a leg at 10 lots was showing 50
+     * and 100, and pressing one got a refusal back; in money, a button
+     * whose spreads are over that cap is off the same way. */
+    var unit = qtyUnit(key);
+    var keys = unit === 'spreads' ? KEYPAD.spreads : KEYPAD.money;
+    var buttons = node.querySelectorAll('.keypad .qty:not(.clr)');
+    Array.prototype.forEach.call(buttons, function (button, i) {
+      var spec = keys[i];
+      if (!spec) { return; }
+      button.dataset.qty = String(spec[0]);
+      button.textContent = spec[1];
+      var spreads = spec[0];
+      if (unit !== 'spreads') {
+        spreads = moneyToSpreads(row, 'BUY', spec[0], unit).spreads || null;
+      }
+      var beyond = cap !== null && spreads !== null && spreads > cap;
+      button.disabled = !!beyond || algoTrades(row);
+      button.title = beyond
+        ? (unit === 'spreads' ? 'Qty ' + spec[0] : spec[1] + ' (' + spreads +
+           ' spreads)') + ' is over what this pair can trade \u2014 it tops '
+          + 'out at ' + cap
+        : (unit === 'spreads' ? '' : spec[1] + ' of ' + (unit === 'margin'
+          ? 'margin' : 'notional value') + (spreads ? ' \u2248 ' + spreads +
+          ' spread(s) now' : ''));
+    });
+  }
+
   function setArmed(key, side, value) {
     var size = parseFloat(value);
     var armed = state.armed[key] || (state.armed[key] = {});
@@ -1941,9 +2056,28 @@
     armed[side] = (isFinite(size) && size > 0) ? size : null;
   }
 
-  function armedFor(key, side) {
+  function armedRaw(key, side) {
+    /* What is in the box, in the ladder's own Qty unit. */
     var armed = state.armed[key] || {};
     return armed[String(side).toLowerCase()] || null;
+  }
+
+  function armedSize(key, side) {
+    /* What the click on `side` will SEND, in spreads: {spreads} (null
+     * for the ladder's default), with the money it came from, or
+     * {reason} when a dollar amount cannot be turned into spreads. */
+    var raw = armedRaw(key, side);
+    var unit = qtyUnit(key);
+    if (!raw || unit === 'spreads') { return {spreads: raw}; }
+    var pair = state.snapshot.pairs[key] || {};
+    var out = moneyToSpreads(pair, String(side).toUpperCase(), raw, unit);
+    out.amount = raw;
+    out.unit = unit;
+    return out;
+  }
+
+  function armedFor(key, side) {
+    return armedSize(key, side).spreads || null;
   }
 
   function restingOn(quote) {
@@ -2039,7 +2173,14 @@
             'turn the Algo off in the title bar to trade by hand.');
       return;
     }
-    var armed = armedFor(key, side);
+    // A DOLLAR AMOUNT THAT CANNOT BE SIZED IS REFUSED - never sent at
+    // the ladder's default instead, which is a different size.
+    var sized = armedSize(key, side);
+    if (sized.reason) {
+      toast((pair.name || key) + ': not sent - ' + sized.reason, 'down');
+      return;
+    }
+    var armed = sized.spreads || null;
     var quantity = armed || pair.default_quantity;
     var payload = {pair: key, side: side, level: level};
     if (armed) { payload.quantity = armed; }
@@ -2234,6 +2375,7 @@
     ['.ls-az-atr-target', 'atr_target_mult', 'number'],
     ['.ls-az-progress', 'progress_bar', 'check'],
     ['.ls-az-qty', 'algo_qty', 'number'],
+    ['.ls-az-margin', 'algo_margin', 'number'],
     ['.ls-az-maxtrades', 'max_trades_day', 'number'],
     ['.ls-az-loss', 'daily_loss_limit', 'number'],
     ['.ls-az-losses', 'max_losses_row', 'number'],
@@ -2974,26 +3116,30 @@
     // arithmetic was right and the button should not have been there.
     var cap = (row.max_qty === null || row.max_qty === undefined)
       ? null : Number(row.max_qty);
-    node.querySelectorAll('.keypad .qty').forEach(function (button) {
-      var size = Number(button.dataset.qty);
-      var beyond = cap !== null && button.dataset.qty && size > cap;
-      button.disabled = !!beyond || algoTrades(row);
-      button.title = beyond
-        ? 'Qty ' + size + ' is over what this pair can trade — it tops '
-          + 'out at ' + cap
-        : '';
-    });
+    keypadFor(key, row, node, cap);
 
+    var unit = qtyUnit(key);
+    var unitBox = node.querySelector('.qty-unit');
+    if (unitBox && document.activeElement !== unitBox) { unitBox.value = unit; }
     ['buy', 'sell'].forEach(function (side) {
       var box = node.querySelector(side === 'buy' ? '.armed' : '.sell-qty');
-      var armed = armedFor(key, side);
+      var raw = armedRaw(key, side);
+      var sized = armedSize(key, side);
+      var armed = sized.spreads || null;
+      var label = node.querySelector(side === 'buy' ? '.qty-buy' : '.qty-sell');
+      if (label) {
+        label.textContent = (side === 'buy' ? 'Qty BUY' : 'Qty SELL') +
+          (unit === 'spreads' ? '' : ' $');
+      }
+      box.step = unit === 'spreads' ? '0.01' : '100';
+      box.placeholder = unit === 'spreads' ? '' : '$';
       if (document.activeElement !== box) {
-        box.value = armed ? String(armed)
-          : (row.default_quantity === null ||
+        box.value = raw ? String(raw)
+          : (unit !== 'spreads' || row.default_quantity === null ||
              row.default_quantity === undefined
               ? '' : String(row.default_quantity));
       }
-      box.classList.toggle('on', !!armed);
+      box.classList.toggle('on', !!raw);
       var size = armed || row.default_quantity;
       // OVER WHAT THE BROKER WILL TAKE. The refusal already says so
       // once the click is made; this says it before, on the box the
@@ -3002,16 +3148,33 @@
       box.title = cap === null ? ''
         : 'this pair tops out at Qty ' + cap + ' — the smaller of what '
           + 'the two brokers will take';
-      var sized = (size === null || size === undefined) ? '' : ' ' + size;
+      var shown = (size === null || size === undefined) ? '' : ' ' + size;
       var button = node.querySelector(
         side === 'buy' ? '.buy-touch' : '.sell-touch');
-      button.textContent = (side === 'buy' ? 'BUY' : 'SELL') + sized;
+      var word = side === 'buy' ? 'BUY' : 'SELL';
+      // IN MONEY: the spreads the click will send, and the money they
+      // came from - or that it will not send, and why.
+      if (sized.reason) {
+        button.innerHTML = word + ' \u2014<small class="qty-money">no size' +
+          '</small>';
+        button.title = 'Not sent: ' + sized.reason;
+      } else if (raw && unit !== 'spreads') {
+        button.innerHTML = escapeHtml(word + shown) +
+          '<small class="qty-money">' + escapeHtml(money(raw)) + ' ' +
+          (unit === 'margin' ? 'margin' : 'notional') + '</small>';
+        button.title = money(raw) + ' of ' + (unit === 'margin'
+          ? 'margin' : 'notional value') + ' \u00f7 ' + money(sized.per) +
+          ' a spread = ' + size + ' spread(s), rounded down';
+      } else {
+        button.textContent = word + shown;
+        button.title = '';
+      }
     });
     Array.prototype.forEach.call(node.querySelectorAll('.keypad .qty'),
       function (button) {
         var size = parseFloat(button.dataset.qty);
         button.classList.toggle('on',
-          armedFor(key, 'buy') === size && armedFor(key, 'sell') === size);
+          armedRaw(key, 'buy') === size && armedRaw(key, 'sell') === size);
       });
     // Which accounts this ladder is routed across, and their logins.
     var accounts = state.snapshot.accounts || {};
@@ -3485,6 +3648,34 @@
       fmt(rest, 2).replace(/\.?0+$/, '') + ' has no close order.</div>';
   }
 
+  // THE ALGO'S SIZE, AS IT WILL BE SENT: Algo qty, or Algo margin $
+  // over what MT5 says one spread ties up - and why there is none.
+  function algoSizeWords(size) {
+    if (!size || !size.margin) { return ''; }
+    if (size.reason) { return ' \u00b7 waiting: no size'; }
+    return ' \u00b7 from ' + money(size.margin) + ' margin';
+  }
+
+  function algoSizeQty(size) {
+    /* Sized by margin and worked out: the spreads it WILL send. */
+    return size && size.margin && !size.reason ? size.qty : null;
+  }
+
+  function algoSizeTone(size) {
+    return size && size.margin && size.reason ? 'down' : '';
+  }
+
+  function algoSizeTitle(size) {
+    if (!size || !size.margin) {
+      return 'Algo qty spreads (Algo margin $ is off)';
+    }
+    if (size.reason) { return 'Algo margin ' + money(size.margin) + ': ' +
+                              size.reason; }
+    return money(size.margin) + ' of margin \u00f7 ' +
+      money(size.per_spread) + ' a spread (MT5\u2019s own, the dearer ' +
+      'direction), rounded down';
+  }
+
   function renderAlgoWindow(key, row) {
     /* SIGNAL & POSITION, STATISTICS, FILTERS — the stat-arb dashboard's
      * three panels, for one ladder, from the engine's Algo block. */
@@ -3724,7 +3915,10 @@
           ? '/' + params.max_trades_day : '') + ' trades · ' +
           (day.losses_row || 0) + ' in a row · ' + moneyOr(day.pnl),
          '', 'the day\u2019s limits stop entries, never exits', true) +
-      kv('Size', fmt(filters.qty || params.algo_qty || 1, 2) + ' spread(s)') +
+      kv('Size', fmt(algoSizeQty(row.algo_size) || filters.qty ||
+                     params.algo_qty || 1, 2) + ' spread(s)' +
+         algoSizeWords(row.algo_size), algoSizeTone(row.algo_size),
+         algoSizeTitle(row.algo_size), true) +
       '</div><div class="aw-blocked"><div class="aw-head2">Last signal blocked'
       + '</div>' + (last
         ? '<div><b>' + escapeHtml(sideWords(last.side)) + '</b> z ' +
@@ -3816,15 +4010,7 @@
     // arithmetic was right and the button should not have been there.
     var cap = (row.max_qty === null || row.max_qty === undefined)
       ? null : Number(row.max_qty);
-    node.querySelectorAll('.keypad .qty').forEach(function (button) {
-      var size = Number(button.dataset.qty);
-      var beyond = cap !== null && button.dataset.qty && size > cap;
-      button.disabled = !!beyond || algoTrades(row);
-      button.title = beyond
-        ? 'Qty ' + size + ' is over what this pair can trade — it tops '
-          + 'out at ' + cap
-        : '';
-    });
+    keypadFor(row.key, row, node, cap);
 
     // With the Algo on, these rows are its band — drawn by renderAlgo.
     (algoShown ? [] : ['buy', 'sell']).forEach(function (side) {
@@ -7996,8 +8182,10 @@
     var lower = e.key.toLowerCase();
 
     if (QUANTITY_KEYS[e.key] !== undefined) {
-      setArmed(key, 'buy', QUANTITY_KEYS[e.key]);
-      setArmed(key, 'sell', QUANTITY_KEYS[e.key]);
+      // In a money unit the keys are the $ keypad: 1K ... 100K.
+      var scale = qtyUnit(key) === 'spreads' ? 1 : 1000;
+      setArmed(key, 'buy', QUANTITY_KEYS[e.key] * scale);
+      setArmed(key, 'sell', QUANTITY_KEYS[e.key] * scale);
       return render();
     }
     if (e.key === '0') {
@@ -8352,6 +8540,7 @@
     panelId: panelId, openPanel: openPanel, closePanel: closePanel,
     fmt: fmt, money: money, DASH: DASH,
     tidyWindows: tidyWindows, tileWindows: tileWindows, sound: sound,
+    moneyToSpreads: moneyToSpreads, qtyUnit: qtyUnit,
     sizingPane: sizingPane, sizingRow: sizingRow,
     sizingMarket: sizingMarket, sizingSheetHtml: sizingSheetHtml,
     showFairWindow: showFairWindow, setAlgo: setAlgo,
