@@ -225,6 +225,15 @@ class AlgoDesk:
         run = self._runs.get(key)
         return run.mode if run else None
 
+    def candles(self, key):
+        """The candles a running Algo judges on, or None when it is off.
+
+        Read by the signal journal's shadow Algo, so that with the Algo
+        on the two read ONE band and cannot disagree about z. Read only:
+        the shadow never observes into them."""
+        run = self._runs.get(key)
+        return run.candles if run else None
+
     def turn_on(self, pair, mode=algo_module.DRY_RUN, confirmed=False,
                 adopt=()):
         """Switch one ladder's Algo on, or change its mode. Refused, in
@@ -314,7 +323,7 @@ class AlgoDesk:
                          'signal'):
                 setattr(run, name, getattr(was, name))
             run.signal.params = run.params
-        params = algo_module.clean_params(getattr(pair, 'algo_params', None))
+        params = algo_module.params_for(pair)
         if params != run.params:
             # A new threshold is the same series read differently: the
             # band stays, the rules change on this pass.
@@ -541,12 +550,12 @@ class AlgoDesk:
     @staticmethod
     def _signature(pair):
         """What makes a candle series: its size, its length, its beta."""
-        params = algo_module.clean_params(getattr(pair, 'algo_params', None))
+        params = algo_module.params_for(pair)
         return (params['timeframe_min'], params['length'],
                 float(pair.hedge_ratio or 1.0))
 
     def _new_run(self, pair):
-        params = algo_module.clean_params(getattr(pair, 'algo_params', None))
+        params = algo_module.params_for(pair)
         anchor = bands.round_offset(self.offset_for(pair.account_a)) or 0.0
         run = _Run(self._signature(pair), params, anchor, self.clock())
         if self.store is not None:
@@ -596,7 +605,7 @@ class AlgoDesk:
     def history(self, pair, days):
         """`days` of closed spread candles from MT5, for a backtest —
         built exactly as the live band's history is. (rows, why not)."""
-        params = algo_module.clean_params(getattr(pair, 'algo_params', None))
+        params = algo_module.params_for(pair)
         anchor = bands.round_offset(self.offset_for(pair.account_a)) or 0.0
         run = _Run(self._signature(pair), params, anchor, self.clock())
         per_day = int(round(1440.0 / params['timeframe_min']))
