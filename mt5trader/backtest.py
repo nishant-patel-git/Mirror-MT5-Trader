@@ -94,6 +94,26 @@ def run(rows, params, width, cost_in, levels, offset_sec=None,
     """
     p = algo_module.clean_params(params)
     p['confirm_ticks'] = 1                 # one candle is one look
+    # The calm filter, the cointegration gate and the correlation break
+    # read the LEGS' own MT5 history, and a replay of spread candles has
+    # none: each is replayed off, and said so.
+    skipped = [caveat for key, caveat in (('calm_on', CALM_CAVEAT),
+                                          ('coint_on', COINT_CAVEAT),
+                                          ('corr_on', CORR_CAVEAT))
+               if p[key]]
+    p['calm_on'] = p['coint_on'] = p['corr_on'] = False
+    # VOL levels come priced in `levels['by_side']` from TODAY's daily
+    # sigma (the coordinator prices them), and are said to.
+    if any('VOL' in (s['stop_mode'], s['target_mode'])
+           for s in (algo_module.for_side(p, 'SELL'),
+                     algo_module.for_side(p, 'BUY'))):
+        skipped.append(VOL_CAVEAT)
+    # One look per candle is one quote: a stop fires at the candle that
+    # breaches it. A replayed candle is a traded bar, never a shut
+    # market's frozen quote, so the shut-market hold has nothing to do.
+    if p['stop_confirm_quotes'] > 1:
+        skipped.append(STOP_CONFIRM_CAVEAT)
+    p['stop_confirm_quotes'] = 1
     signal = algo_module.AlgoSignal(p)
     tf = p['timeframe_min'] * 60.0
     rows = sorted((float(b), float(c)) for b, c in rows or ()
@@ -210,7 +230,28 @@ def run(rows, params, width, cost_in, levels, offset_sec=None,
                        'exit': None, 'reason': 'still open', 'pnl': None})
     return {'trades': trades, 'held': held,
             'summary': summarise(trades, rows, tf),
-            'caveats': CAVEATS}
+            'caveats': CAVEATS + skipped}
+
+
+CALM_CAVEAT = ('the calm filter is not replayed: it reads the two legs\' '
+               'prices, and the replay has only the spread - entries it '
+               'would have held back are taken here')
+
+COINT_CAVEAT = ('the cointegration gate is not replayed: it reads both '
+                'legs\' 15-minute history, and the replay has only the '
+                'spread - entries it would have held back are taken here')
+
+VOL_CAVEAT = ('VOL stops and targets use TODAY\'s daily sigma of the spread '
+              'on every replayed entry - live, each trade freezes the sigma '
+              'of its own day')
+
+STOP_CONFIRM_CAVEAT = ('quote-confirmed stops are not replayed: a candle is '
+                       'one look, so a stop fires at the first candle that '
+                       'breaches it')
+
+CORR_CAVEAT = ('the correlation-break pause is not replayed: it reads '
+               'the two legs\' daily closes, and the replay has only the '
+               'spread - entries it would have paused are taken here')
 
 
 CAVEATS = [

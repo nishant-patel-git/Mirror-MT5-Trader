@@ -5288,6 +5288,97 @@ def test_the_Algo_has_a_window_of_its_own_with_the_three_panels(page):
         "() => !document.querySelector('.window.algowin')", timeout=WAIT)
 
 
+def test_the_history_filters_have_chips_that_say_whether_they_block(page):
+    """Calm, Coint and Corr - the filters that read the legs' own MT5
+    history - each on its own chip. Coint: PASS / FAIL with t and
+    half-life, 'Coint · watch' while it only shows and a FAIL red only
+    once it blocks; unmeasured is a dash watching, WAIT blocking. Calm
+    and Corr: OFF when off (the control), a cross when they hold entries
+    back, WAIT with the reason while unmeasured."""
+    open_ladder(page)
+    publisher = page.paths['publisher']
+    publisher.algo = 'ALGO'
+    coint = {'on': False, 't': -3.1, 'half_life_h': 9.5, 'limit_t': -2.86,
+             'limit_hl_h': 24, 'days': 7, 'state': 'PASS', 'now_at': None,
+             'note': None}
+    calm = {'on': False, 'moved_pct': None, 'limit': 2.0, 'days': 7,
+            'state': None, 'note': None}
+    corr = {'on': False, 'long': None, 'recent': None, 'recent_days': 15,
+            'days': None, 'min': 0.4, 'max_drop': 0.3, 'state': None,
+            'reason': None, 'note': None}
+    win = '.window.algowin '
+
+    def show(coint_over=None, calm_over=None, corr_over=None):
+        page.evaluate("() => document.activeElement && "
+                      "document.activeElement.blur()")
+        block = _algo_block()
+        block['filters']['coint'] = dict(coint, **(coint_over or {}))
+        block['filters']['calm'] = dict(calm, **(calm_over or {}))
+        block['filters']['corr'] = dict(corr, **(corr_over or {}))
+        publisher.algo_block = block
+        publisher.publish()
+
+    def wait_for(chip, text, label=None):
+        page.wait_for_function(
+            "([sel, t, l]) => { const c = document.querySelector(sel);"
+            " return c && c.querySelector('.aw-badge').textContent === t"
+            " && (l === null || c.querySelector('small').textContent === l); }",
+            arg=[win + chip, text, label], timeout=WAIT)
+        return page.locator(win + chip + ' .aw-badge')
+
+    try:
+        show()
+        page.wait_for_selector(win + '.aw-coint', timeout=WAIT)
+        b = wait_for('.aw-coint', 'PASS', 'Coint · watch')
+        assert 'ok' in b.get_attribute('class')
+        title = b.get_attribute('title')
+        assert 't -3.10' in title and '9.5 h' in title and '-2.86' in title
+        # The CONTROLS: off, Calm and Corr hold nothing and say OFF.
+        assert 'off' in wait_for('.aw-calm', 'OFF', 'Calm').get_attribute(
+            'class')
+        assert 'off' in wait_for('.aw-corr', 'OFF', 'Corr').get_attribute(
+            'class')
+        show({'t': -1.4, 'half_life_h': 40.0, 'state': 'FAIL'})
+        b = wait_for('.aw-coint', 'FAIL', 'Coint · watch')
+        assert 'wait' in b.get_attribute('class')
+        assert 'does not block' in b.get_attribute('title')
+        show({'t': -1.4, 'half_life_h': 40.0, 'state': 'FAIL', 'on': True},
+             {'on': True, 'moved_pct': -2.4, 'state': 'MOVING'},
+             {'on': True, 'long': 0.91, 'recent': 0.12, 'state': 'BROKEN',
+              'reason': "the legs' correlation broke"})
+        b = wait_for('.aw-coint', 'FAIL', 'Coint')
+        assert 'bad' in b.get_attribute('class')
+        assert 'no new trade' in b.get_attribute('title')
+        b = wait_for('.aw-calm', '\u2717')
+        assert 'bad' in b.get_attribute('class')
+        assert '-2.40%' in b.get_attribute('title')
+        b = wait_for('.aw-corr', '\u2717')
+        assert 'bad' in b.get_attribute('class')
+        assert '0.12' in b.get_attribute('title')
+        assert 'entries paused' in b.get_attribute('title')
+        show({'t': None, 'half_life_h': None, 'state': None, 'note': 'no leg'})
+        wait_for('.aw-coint', '\u2014', 'Coint · watch')
+        show({'t': None, 'half_life_h': None, 'state': None, 'note': 'no leg',
+              'on': True},
+             {'on': True, 'note': 'MT5 returned no 60-minute bars for leg A'},
+             {'on': True, 'reason': 'correlation of the legs not measured - '
+                                    'daily bars not read yet'})
+        b = wait_for('.aw-coint', 'WAIT', 'Coint')
+        assert 'no leg' in b.get_attribute('title')
+        b = wait_for('.aw-calm', 'WAIT')
+        assert 'no 60-minute bars' in b.get_attribute('title')
+        b = wait_for('.aw-corr', 'WAIT')
+        assert 'not measured' in b.get_attribute('title')
+        # Holding legs: the recent correlation itself, in green.
+        show(corr_over={'on': True, 'long': 0.91, 'recent': 0.88,
+                        'state': 'HOLDING'})
+        assert 'ok' in wait_for('.aw-corr', '0.88').get_attribute('class')
+    finally:
+        publisher.algo = 'NONE'
+        publisher.algo_block = None
+        publisher.publish()
+
+
 def test_a_blocked_signal_names_the_filter_that_held_it(page):
     open_ladder(page)
     publisher = page.paths['publisher']
@@ -5336,6 +5427,9 @@ def test_in_a_position_the_Algo_window_shows_entry_legs_levels_and_the_bar(
         text = page.text_content('.window.algowin .aw-signal')
         assert 'LONG' in text and 'TP 59.31' in text and 'SL 58.91' in text
         assert '4351.10' in text and '4351.40' in text      # leg B fill/now
+        # The move beside it, in price and in %: +0.30 on 4351.10.
+        assert '(+0.30, +0.01%)' in text, text
+        assert '(+0.20, +0.00%)' in text, text               # leg A
         assert '50% to TP' in text
         publisher.algo_block = _algo_block(state='WATCHING', signal=None)
         publisher.publish()
@@ -5827,12 +5921,15 @@ def test_a_position_is_marked_on_the_ladder_and_named_plainly(page):
             'closing_spread': levels[5], 'break_even': None,
             'tp': levels[7], 'sl': levels[2], 'exit': None}
     publisher.algo_block = _algo_block(state='IN_POSITION', signal=None,
-                                       positions=[held])
+                                       positions=[held], mean=levels[6])
     try:
         publisher.publish()
         page.wait_for_selector('.ladder .lvl-tag.tp', timeout=WAIT)
         assert page.locator('.ladder .lvl-tag.entry').count() == 1
         assert page.locator('.ladder .lvl-tag.sl').count() == 1
+        # M: the Algo's mean, on its row, while the position is on.
+        mean = page.locator('.ladder .lvl-tag.mean')
+        assert mean.count() == 1 and mean.text_content() == 'M'
         # Unmeasured is not marked: no break-even, no BE tag.
         assert page.locator('.ladder .lvl-tag.be').count() == 0
         page.wait_for_function(
@@ -5840,6 +5937,12 @@ def test_a_position_is_marked_on_the_ladder_and_named_plainly(page):
             " || {textContent: ''}).textContent.indexOf('SHORT 1') === 0",
             timeout=WAIT)
         assert 'YOUR' not in page.text_content('.window.algowin .aw-pos')
+        # CONTROL - flat: no M. It is there to track a position.
+        publisher.algo_block = _algo_block(mean=levels[6])
+        publisher.publish()
+        page.wait_for_selector('.ladder .lvl-tag.tp', state='detached',
+                               timeout=WAIT)
+        assert page.locator('.ladder .lvl-tag.mean').count() == 0
     finally:
         publisher.algo = 'NONE'
         publisher.algo_block = None
@@ -7357,3 +7460,196 @@ def test_notional_dollars_are_both_legs_lots_contract_and_price(page):
         {contract_a: 1000, contract_b: 1000, market: {}},
         'BUY', 1000000, 'notional')""")
     assert 'not known' in none['reason']
+
+
+
+# -- the Algo window: expiry, leverage, beta, 0.10, round trip, prices ------
+
+def _algo_window_text(page, extra, selector, block=None, ready=None):
+    """The Algo window's `selector` text for published pair fields and
+    Algo block. `ready`: a JS condition on that text to wait for."""
+    open_ladder(page)
+    publisher = page.paths['publisher']
+    was = dict(publisher.pair_extra)
+    publisher.algo = 'ALGO'
+    publisher.algo_block = block or _algo_block()
+    publisher.pair_extra.update(extra)
+    try:
+        publisher.publish()
+        page.wait_for_selector('.window.algowin ' + selector, timeout=WAIT)
+        page.evaluate('() => { if (document.activeElement) '
+                      '{ document.activeElement.blur(); } '
+                      'window.MT5Trader.render(); }')
+        if ready:
+            page.wait_for_function(
+                "([sel, word]) => (document.querySelector('.window.algowin ' "
+                "+ sel) || {textContent: ''}).textContent.includes(word)",
+                arg=[selector, ready], timeout=WAIT)
+        return page.locator('.window.algowin ' + selector).first \
+            .text_content()
+    finally:
+        publisher.pair_extra.clear()
+        publisher.pair_extra.update(was)
+        publisher.algo = 'NONE'
+        publisher.algo_block = None
+        publisher.publish()
+        page.wait_for_function(
+            "() => !document.querySelector('.window.algowin')", timeout=WAIT)
+
+
+def _algo_leg_expiries(page, expiry, positions=None):
+    """[(text, red)] of the Algo window's expiry lines, and the title's
+    badge (hidden, text)."""
+    open_ladder(page)
+    publisher = page.paths['publisher']
+    was = dict(publisher.pair_extra)
+    publisher.algo = 'ALGO'
+    publisher.algo_block = _algo_block()
+    publisher.pair_extra['leg_expiry'] = expiry
+    if positions is not None:
+        publisher.pair_extra['positions'] = positions
+    try:
+        publisher.publish()
+        page.wait_for_selector('.window.algowin .aw-legs', timeout=WAIT)
+        page.wait_for_function(
+            "(n) => document.querySelectorAll('.window.algowin .aw-leg-exp')"
+            ".length === n", arg=sum(1 for leg in ('a', 'b')
+                                     if (expiry.get(leg) or {}).get('date')),
+            timeout=WAIT)
+        page.evaluate('() => { if (document.activeElement) '
+                      '{ document.activeElement.blur(); } '
+                      'window.MT5Trader.render(); }')
+        lines = page.evaluate("""() => Array.from(document.querySelectorAll(
+            '.window.algowin .aw-leg-exp')).map(n => [n.textContent,
+            n.classList.contains('expiring')])""")
+        badge = page.evaluate("""() => {
+            const b = document.querySelector('.window.algowin .aw-expiry');
+            return b ? [b.hidden, b.textContent] : [true, ''];
+        }""")
+        return lines, badge
+    finally:
+        publisher.pair_extra.clear()
+        publisher.pair_extra.update(was)
+        publisher.algo = 'NONE'
+        publisher.algo_block = None
+        publisher.publish()
+        page.wait_for_function(
+            "() => !document.querySelector('.window.algowin')", timeout=WAIT)
+
+
+def test_a_leg_inside_ten_days_is_red_in_the_algo_window_and_title(page):
+    """FxPro made #UKOil_F27 close-only before its date, and the Algo
+    kept failing 10044. A leg inside the warning stands out, says what
+    to do, and the window's title says EXPIRES."""
+    lines, badge = _algo_leg_expiries(page, {
+        'warn_days': 10, 'warning': 'leg B GC1226 expires in 7 days',
+        'a': {'date': '2026-12-21', 'days_left': 18, 'source': 'MT5',
+              'symbol': 'XAUUSD_'},
+        'b': {'date': '2026-12-10', 'days_left': 7, 'source': 'typed',
+              'symbol': 'GC1226'}})
+    (a, a_red), (b, b_red) = lines
+    assert b == ('expires 10 Dec 2026 · 7 days left — roll before '
+                 'entering'), b
+    assert b_red
+    assert badge == [False, 'EXPIRES 7d'], badge
+    # CONTROL: 18 days out is outside the warning - plain, no advice.
+    assert a == 'expires 21 Dec 2026 · 18 days left', a
+    assert not a_red
+
+
+def test_CONTROL_no_leg_inside_the_warning_no_title_badge(page):
+    lines, badge = _algo_leg_expiries(page, {
+        'warn_days': 10, 'warning': None,
+        'a': {'date': None, 'days_left': None, 'symbol': 'XAUUSD_'},
+        'b': {'date': '2027-01-20', 'days_left': 48, 'source': 'MT5',
+              'symbol': 'GC1226'}})
+    # A spot leg (no expiry) shows nothing at all.
+    assert lines == [['expires 20 Jan 2027 · 48 days left', False]]
+    assert badge[0] is True
+
+
+def test_the_expiry_line_counts_the_open_positions_and_says_EXPIRED(page):
+    html = page.evaluate("""() => window.MT5Trader.legExpiryHtml('B',
+        {date: '2026-12-01', days_left: -2, symbol: 'GC1226'}, 10, 2)""")
+    assert 'expiring' in html and 'EXPIRED 1 Dec 2026' in html
+    assert '2 positions open: close or roll' in html
+    # CONTROL: outside the warning, the open positions are not mentioned.
+    calm = page.evaluate("""() => window.MT5Trader.legExpiryHtml('B',
+        {date: '2027-01-20', days_left: 48, symbol: 'GC1226'}, 10, 2)""")
+    assert 'class="aw-leg-exp"' in calm and 'position' not in calm
+
+
+def test_the_algo_window_shows_the_trades_leverage(page):
+    """Leverage = both legs' value / MT5's margin, the dearer side:
+    1 x 100 x 4292 + 1 x 100 x 4351 = 864,300 over 17,286 = 50.0x."""
+    open_ladder(page)
+    market = page.evaluate("""() => window.MT5Trader.state.snapshot
+        .pairs['XAUUSD_|GC1226'].market""")
+    market = dict(market, leg_a_mid=4292.0, leg_b_mid=4351.0)
+    notional = 100 * 4292.0 + 100 * 4351.0
+    extra = {'market': market, 'contract_a': 100.0, 'contract_b': 100.0,
+             'clip_lots_a': 1.0, 'clip_lots_b': 1.0,
+             'margin_per_spread_buy': notional / 60,
+             'margin_per_spread_sell': notional / 50}
+    text = _algo_window_text(page, extra, '.aw-filters', ready='Leverage')
+    assert 'Leverage50.0x' in text.replace(' ', ''), text
+    # CONTROL: MT5 has not priced the margin - a dash, never a guess.
+    extra['margin_per_spread_sell'] = None
+    text = _algo_window_text(page, extra, '.aw-filters', ready='Leverage')
+    assert 'Leverage—' in text.replace(' ', ''), text
+
+
+def test_the_algo_window_shows_beta_and_what_a_tenth_of_spread_is_worth(page):
+    """Beta, and 0.10 of spread in money: k 100 x 0.10 = $10 per Qty,
+    $30 at the Algo's 3 Qty."""
+    block = _algo_block()
+    block['filters']['qty'] = 3
+    text = _algo_window_text(page, {'hedge_ratio': 0.0188,
+                                    'spread_units': 100.0},
+                             '.aw-stats', block=block, ready='0.10 move')
+    flat = text.replace(' ', '')
+    assert 'Beta(β)0.0188' in flat, text
+    assert '$10.00/Qty·$30.00at3.00Qty' in flat, text
+    # CONTROL: k unknown - a dash, never $0.00.
+    block = _algo_block()
+    block['filters']['qty'] = 3
+    text = _algo_window_text(page, {'hedge_ratio': 0.0188,
+                                    'spread_units': None},
+                             '.aw-stats', block=block, ready='0.10 move')
+    assert '0.10move—' in text.replace(' ', ''), text
+
+
+def test_the_round_trip_is_broken_down_one_row_each(page):
+    """$3 round trip at k 100 x 1 Qty = 0.03 points; commission and
+    bid-ask on rows of their own."""
+    text = _algo_window_text(page, {'spread_units': 100.0}, '.aw-filters',
+                             ready='Round trip')
+    flat = text.replace(' ', ' ')
+    assert 'Round trip$3.00 · 0.03 pts' in flat, text
+    assert 'Commission$1.00' in flat.replace(' ', '') and 'Bid-ask' in flat
+    # CONTROL: no slippage allowance set - no row for it.
+    assert 'Slippage allowance' not in flat
+    # k unknown: the money stands, the points are not made up.
+    text = _algo_window_text(page, {'spread_units': None}, '.aw-filters',
+                             ready='Round trip')
+    assert 'pts' not in text, text
+
+
+def test_last_signal_blocked_and_last_order_carry_the_spread(page):
+    block = _algo_block(
+        last_blocked={'side': 'BUY', 'z': -1.5, 'at': 1700000000,
+                      'spread': -12.07, 'reason': 'warming up'},
+        recent=[{'action': 'ENTER', 'side': 'SELL', 'z': 2.6,
+                 'spread': 59.12, 'at': 1700000000, 'mode': 'LIVE',
+                 'done': True}])
+    text = _algo_window_text(page, {}, '.aw-filters', block=block,
+                             ready='Last order')
+    assert 'L to H @ -12.0700 z' in text, text
+    assert 'ENTER H to L @ 59.1200 z' in text, text
+    assert 'LIVE — sent, done' in text, text
+    # CONTROL: no spread recorded (an older row) - no "@" at all.
+    block['last_blocked'].pop('spread')
+    block['recent'][0].pop('spread')
+    text = _algo_window_text(page, {}, '.aw-filters', block=block,
+                             ready='Last order')
+    assert '@' not in text, text

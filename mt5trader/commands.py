@@ -295,6 +295,9 @@ class CommandRunner:
         'CLICK_CONVENTION': lambda v: (
             'TOUCH' if str(v).strip().upper() == 'TOUCH' else 'TT'),
         'MARKET_PROTECTION_TICKS': float,
+        #: Display only: how close to expiry a leg turns red.
+        'EXPIRY_WARN_DAYS': lambda v: (None if v in (None, '')
+                                       else max(0.0, float(v))),
         'CLICK_AWAY_RESTS': lambda v: bool(v),
         'REFUSE_SHARED_ACCOUNT': lambda v: bool(v),
         'TP_TARGET_PCT_OF_MARGIN': lambda v: max(0.0, float(v)),
