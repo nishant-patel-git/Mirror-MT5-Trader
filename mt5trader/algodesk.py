@@ -76,11 +76,15 @@ class RecordingSink:
     def handle(self, pair_key, intent, mode=algo_module.DRY_RUN):
         detail = dict(intent, mode=mode)
         z = intent.get('z')
-        logging.info('[ALGO %s] %s %s %s z=%s spread=%s (%s, nothing sent)',
+        # Said as it is: in LIVE the next line is what was SENT and what
+        # came of it; only a signals run sends nothing.
+        logging.info('[ALGO %s] %s %s %s z=%s spread=%s (%s)',
                      pair_key, intent.get('action'), intent.get('side'),
                      intent.get('reason') or '',
                      '—' if z is None else f'{z:+.2f}',
-                     intent.get('spread'), mode)
+                     intent.get('spread'),
+                     'LIVE - sending' if mode == algo_module.LIVE
+                     else 'signals only, nothing sent')
         if self.store is not None:
             try:
                 self.store.event('algo_signal', pair_key, **detail)
@@ -164,6 +168,8 @@ class _Run:
         self.candles = bands.SpreadCandles(params['timeframe_min'] * 60.0,
                                            params['length'], anchor)
         self.signal = algo_module.AlgoSignal(params)
+        #: The arming last written down with the warm-up.
+        self.armed_saved = {'BUY': False, 'SELL': False}
         self.started_at = started_at
         self.history = {'state': 'pending', 'note': None, 'at': None,
                         'candles': 0}
@@ -320,7 +326,7 @@ class AlgoDesk:
             for name in ('mode', 'mine', 'day', 'retry', 'entry_z',
                          'blocked_journal', 'signal_alert',
                          'recent', 'last_blocked', 'live_sec', 'live_at',
-                         'signal'):
+                         'signal', 'armed_saved'):
                 setattr(run, name, getattr(was, name))
             run.signal.params = run.params
         params = algo_module.params_for(pair)
@@ -363,19 +369,29 @@ class AlgoDesk:
                 self._save(pair, run, [closed], 'live')
         self._backfill_if_due(pair, run, now)
         stats = run.candles.stats()
-        filters, check = self._filters(run, md, stats, gates.get('cost'))
+        filters, check = self._filters(run, md, stats, gates.get('cost'),
+                                       gates.get('calm'), gates.get('coint'),
+                                       gates.get('corr'))
         # READY is the band AND the warm-up: a band loaded from history
         # in a second is not a feed that has been watched.
         filters['ready'] = bool(filters['ready'] and gates['warmup']['done'])
         filters['warmup'] = gates['warmup']
         gates['entry_check'] = check
         body = run.signal.evaluate(now, md, stats, positions, gates)
+        if live and run.signal._armed != run.armed_saved:
+            self._save_warmup(pair, run, now)   # the arming, the moment it moves
         body['filters'] = filters
         body['atr'] = self.atr(pair.key, params['atr_period'])
         body['atr_period'] = params['atr_period']
         if body.get('blocked_side'):
             run.last_blocked = {'side': body['blocked_side'],
                                 'z': body.get('blocked_z'), 'at': now,
+                                # The spread it would have gone on at:
+                                # the bid for a SELL, the offer for a BUY.
+                                'spread': (md or {}).get(
+                                    'short_spread'
+                                    if body['blocked_side'] == 'SELL'
+                                    else 'long_spread'),
                                 'reason': body.get('blocked')}
             self._journal_blocked(pair, run, now)
         for intent in body['intents']:
@@ -404,10 +420,11 @@ class AlgoDesk:
         if self.store is None:
             return
         try:
-            saved = self.store.warmup(pair.key)
+            state = self.store.warmup_state(pair.key)
         except Exception as e:
             logging.error('could not read the warm-up: %s', e)
             return
+        saved = None if state is None else (state['live_sec'], state['at'])
         if saved is None:
             # Said, not silent: a missing line read as a missing feature.
             logging.info('[ALGO %s] warm-up starts: nothing saved from '
@@ -420,6 +437,18 @@ class AlgoDesk:
             logging.info('[ALGO %s] warm-up carried over: %.0f min watched, '
                          'back on %.0fs after the last live price',
                          pair.key, live_sec / 60.0, gap)
+            # THE ARMING comes back with it, within the same window: a
+            # stretch armed before the restart, and coming back now, is
+            # still the Algo's entry. The first trusted price after it
+            # disarms it as usual if the spread came back too far in the
+            # gap. A longer gap, or the Algo switched off, starts unarmed.
+            armed = state['armed']
+            if any(armed.values()):
+                run.signal._armed = dict(armed)
+                run.armed_saved = dict(armed)
+                logging.info('[ALGO %s] arming carried over: %s', pair.key,
+                             ', '.join(side for side, on in armed.items()
+                                       if on))
         else:
             logging.info('[ALGO %s] warm-up starts again: %.0f min since the '
                          'last live price it watched', pair.key, gap / 60.0)
@@ -427,12 +456,17 @@ class AlgoDesk:
     def _save_warmup(self, pair, run, now):
         if self.store is None:
             return
+        armed = dict(run.signal._armed)
+        # An arming that CHANGED is saved at once - a restart a second
+        # later must find it - the warm-up's seconds every few.
         if run.warmup_saved_at is not None \
-                and now - run.warmup_saved_at < WARMUP_SAVE_SEC:
+                and now - run.warmup_saved_at < WARMUP_SAVE_SEC \
+                and armed == run.armed_saved:
             return
         run.warmup_saved_at = now
+        run.armed_saved = armed
         try:
-            self.store.save_warmup(pair.key, run.live_sec, now)
+            self.store.save_warmup(pair.key, run.live_sec, now, armed)
         except Exception as e:               # never let a record stop a poll
             logging.error('could not save the warm-up: %s', e)
 
@@ -458,11 +492,12 @@ class AlgoDesk:
             except Exception as e:           # never let a record stop a poll
                 logging.error('could not record a held-back signal: %s', e)
 
-    def _filters(self, run, md, stats, cost_in):
+    def _filters(self, run, md, stats, cost_in, calm=None, coint=None,
+                 corr=None):
         """The filters' readings for the panel, and the entry check —
         `judge_filters`, on this ladder's own candles."""
         return judge_filters(run.params, md, stats, run.candles.closes(),
-                             cost_in)
+                             cost_in, calm, coint, corr)
 
     def _send(self, pair, run, intent, now):
         """Hand a LIVE intent to the live sink, and keep score."""
@@ -661,7 +696,36 @@ def trend_drift(closes, length, lookback, sigma):
     return (now - then) / float(sigma)
 
 
-def judge_filters(p, md, stats, closes, cost_in):
+#: The calm filter reads 1-hour bars of each leg; how far the legs'
+#: price ratio has moved is measured in `algofilters`.
+CALM_BAR_MIN = algofilters.CALM_BAR_MIN
+calm_move = algofilters.calm_move
+
+#: The cointegration gate's test on the spread's 15-minute closes -
+#: measured in `algofilters`, read here by the gate.
+coint_test = algofilters.coint_test
+COINT_BAR_MIN = algofilters.COINT_BAR_MIN
+
+#: The correlation-break filter's daily moves of the two legs.
+CORR_BAR_MIN = 1440
+CORR_WINDOW_DAYS = algofilters.CORR_WINDOW_DAYS
+leg_moves = algofilters.leg_moves
+leg_correlation = algofilters.leg_correlation
+corr_break = algofilters.corr_break
+
+
+def coint_state(p, coint):
+    """PASS, FAIL, or None while the gate is not measured."""
+    t = (coint or {}).get('t')
+    if t is None:
+        return None
+    hl = coint.get('half_life_h')
+    return ('PASS' if t < p['coint_adf'] and hl is not None
+            and hl <= p['coint_hl_max_h'] else 'FAIL')
+
+
+def judge_filters(p, md, stats, closes, cost_in, calm=None, coint=None,
+                  corr=None):
     """The filters' readings for the panel, and the entry check.
 
     Read at the z an entry would be taken at for the panel, so its
@@ -669,6 +733,12 @@ def judge_filters(p, md, stats, closes, cost_in):
     when a stretch confirms. A filter that cannot be priced BLOCKS.
     One function for the live Algo and the backtest, so the backtest
     judges exactly what the live one would.
+
+    The three filters that read the LEGS' own MT5 history are handed
+    their readings by the caller, None while not measured: `calm` the
+    legs' ratio move (`calm_move`), `coint` the spread's ADF test
+    (`coint_test` - always shown, it holds back only with `coint_on`),
+    `corr` the legs' daily-move correlation (`leg_correlation`).
     """
     cost_in = cost_in or {}
     qty = p['algo_qty']
@@ -690,6 +760,8 @@ def judge_filters(p, md, stats, closes, cost_in):
     lookback = max(1, int(round(p['trend_lookback_min']
                                 / float(p['timeframe_min']))))
     drift = trend_drift(closes, p['length'], lookback, sigma)
+    broken = (corr_break(corr, p['corr_min'], p['corr_max_drop'])
+              if p['corr_on'] else None)
 
     def edge_at(z):
         return algofilters.edge(z, sigma, k, qty, cost['total'],
@@ -727,6 +799,35 @@ def judge_filters(p, md, stats, closes, cost_in):
                 return (f"trend: the middle FELL {abs(drift):.1f}σ in the "
                         f"last {p['trend_lookback_min']:g} min — no L to H "
                         f"against it")
+        if p['calm_on']:
+            moved = (calm or {}).get('moved_pct')
+            if moved is None:
+                return (f"calm filter: the {p['calm_days']:g}-day move of "
+                        f"the two legs is not measured yet"
+                        + (f" ({calm['note']})" if (calm or {}).get('note')
+                           else ''))
+            if abs(moved) >= p['calm_pct']:
+                return (f"calm filter: the legs moved {moved:+.1f}% against "
+                        f"each other in {p['calm_days']:g} days (limit "
+                        f"{p['calm_pct']:g}%) — no new trade until it "
+                        f"calms")
+        if p['coint_on']:
+            state = coint_state(p, coint)
+            if state is None:
+                return (f"cointegration gate: the {p['coint_days']:g}-day "
+                        f"test is not measured yet"
+                        + (f" ({coint['note']})" if (coint or {}).get('note')
+                           else ''))
+            if state == 'FAIL':
+                hl = coint.get('half_life_h')
+                return (f"cointegration gate: t {coint['t']:.2f} (needs "
+                        f"below {p['coint_adf']:g}), half-life "
+                        + ('none' if hl is None else f"{hl:.1f} h")
+                        + f" (at most {p['coint_hl_max_h']:g} h) over "
+                        f"{p['coint_days']:g} days — no new trade")
+        if p['corr_on'] and broken:
+            return ('correlation break: ' + broken
+                    + ' — no new trade until they move together again')
         if p['prob_on']:
             verdict = prob_at(z)
             if not verdict['ok']:
@@ -765,6 +866,31 @@ def judge_filters(p, md, stats, closes, cost_in):
         'trend': {'on': p['trend_on'], 'drift_sigma': drift,
                   'state': direction, 'limit': p['trend_sigma'],
                   'lookback_min': p['trend_lookback_min']},
+        'calm': {'on': p['calm_on'],
+                 'moved_pct': (calm or {}).get('moved_pct'),
+                 'limit': p['calm_pct'], 'days': p['calm_days'],
+                 'state': (None if (calm or {}).get('moved_pct') is None
+                           else ('MOVING' if abs(calm['moved_pct'])
+                                 >= p['calm_pct'] else 'CALM')),
+                 'note': (calm or {}).get('note')},
+        'coint': {'on': p['coint_on'], 't': (coint or {}).get('t'),
+                  'half_life_h': (coint or {}).get('half_life_h'),
+                  'limit_t': p['coint_adf'],
+                  'limit_hl_h': p['coint_hl_max_h'],
+                  'days': p['coint_days'], 'state': coint_state(p, coint),
+                  'now_at': (coint or {}).get('now_at'),
+                  'note': (coint or {}).get('note')},
+        'corr': {'on': p['corr_on'], 'long': (corr or {}).get('long'),
+                 'recent': (corr or {}).get('recent'),
+                 'recent_days': p['corr_recent_days'],
+                 'days': (corr or {}).get('days'),
+                 'min': p['corr_min'], 'max_drop': p['corr_max_drop'],
+                 'state': (None if not p['corr_on'] else
+                           ('BROKEN' if broken and (corr or {}).get('recent')
+                            is not None else
+                            ('HOLDING' if not broken else None))),
+                 'reason': broken,
+                 'note': (corr or {}).get('note')},
         'half_life_candles': hl_candles,
         'half_life_minutes': hl_minutes,
         'half_life_band': [p['half_life_min_min'],

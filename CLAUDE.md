@@ -67,6 +67,13 @@ from.
   prices read again before it is sent (`RECHECK_TAKE_PROFIT`) - a
   target is an opportunity, not a risk, and the stop stands meanwhile.
   Stops, the cutoff, kills and manual closes are never re-checked.
+  One more, on the Algo's STOPS only (stop loss, z-stop): with
+  `stop_shut_hold` (on) a stop is not judged on a SHUT market's quote -
+  the ladder's own hours say closed or in its break AND a leg's quote
+  is stale - and is judged again on the first live quote; with
+  `stop_confirm_quotes` above 1 (default 1) it waits for that many fresh
+  quotes. Both are said on the panel ("Stop held"). Neither touches a
+  target's alternatives, the cutoff, a kill, a flatten or a manual close.
 - A refusal carries the broker's own words (`10027 AutoTrading disabled
   by client`), never "check the log".
 - `mt5trader/broker.py` is the only module allowed to import

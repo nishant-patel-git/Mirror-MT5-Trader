@@ -624,3 +624,13 @@ def _working_orders(request, monkeypatch):
     if request.node.get_closest_marker('quote'):
         from mt5trader import config as cfg
         monkeypatch.setitem(cfg.DEFAULT_SETTINGS, 'WORKING_ORDERS', 'QUOTE')
+
+
+@pytest.fixture(autouse=True)
+def _no_coint_reads(monkeypatch):
+    """The cointegration gate reads a week of both legs' 15-minute bars
+    in the background, whether it blocks or not. Not in tests: their
+    legs are fakes counting their calls, and a thread reading them would
+    race the assertions. The gate's own tests switch it back on."""
+    from mt5trader.coordinator import Coordinator
+    monkeypatch.setattr(Coordinator, 'COINT_READS', False)

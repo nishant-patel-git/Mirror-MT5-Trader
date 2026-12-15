@@ -128,6 +128,20 @@ TIMEFRAMES = (1, 5, 15, 30, 60, 240)
 #: same way. The take-profit is NOT here — it is the ladder's existing
 #: `tp_target_pct_of_margin`, so the exit signal and the TP on the Exit
 #: panel are one number, not two that can disagree.
+#: The correlation-break filter ships OFF here (the IBKR desk ships it
+#: ON): it reads daily bars and, unmeasured, blocks - switched on under
+#: a ladder that has been running, it would stop the Algo's entries
+#: without anyone having asked for a new filter. The trader turns it on.
+CORR_ON_DEFAULT = False
+
+#: The calm filter's longest look-back: 30 days of 1-hour bars is 720 of
+#: each leg.
+CALM_DAYS_MAX = 30.0
+
+#: The cointegration gate's longest look-back: 30 days of 15-minute bars
+#: is 2,880 of each leg.
+COINT_DAYS_MAX = 30.0
+
 DEFAULT_PARAMS = {
     'entry_z': 2.5,
     #: Which way the Algo may ENTER: BOTH, H_TO_L (sell the spread
@@ -162,6 +176,41 @@ DEFAULT_PARAMS = {
     'trend_on': True,
     'trend_sigma': 1.0,
     'trend_lookback_min': 120,
+    #: CALM MARKET: no new entry, on either side, while the two legs'
+    #: price ratio (A / B, mid of each bar) has moved `calm_pct` % or
+    #: more over the last `calm_days` days. A pair that has re-rated that
+    #: far in a week is trending on news, and a band fitted to the last
+    #: hours keeps fading it. Measured on MT5's 1-hour bars of both legs;
+    #: a move that cannot be measured BLOCKS, as every filter does. Exits
+    #: are never held back.
+    'calm_on': False,
+    'calm_pct': 2.0,
+    'calm_days': 7.0,
+    #: COINTEGRATION GATE: is the spread mean-reverting at all this week?
+    #: Over the last `coint_days` days of MT5's 15-minute closes of the
+    #: spread (leg B - beta x leg A, mid), an ADF test - the change in the
+    #: spread against its last level - and the half-life it implies. PASS
+    #: when the test's t is below `coint_adf` (-2.86 is 95 % confidence)
+    #: and the half-life is at most `coint_hl_max_h` hours. Always
+    #: measured and shown on the Coint chip; it holds back new entries,
+    #: on either side, only with `coint_on` - and then, as every filter
+    #: does, an unmeasured gate BLOCKS. Exits are never held back.
+    'coint_on': False,
+    'coint_days': 7.0,
+    'coint_adf': -2.86,
+    'coint_hl_max_h': 24.0,
+    #: CORRELATION BREAK: no new entry, on either side, while the two
+    #: legs have stopped moving together - their daily moves over the
+    #: last `corr_recent_days` correlate under `corr_min`, or more than
+    #: `corr_max_drop` below the pair's own normal (the whole window of
+    #: CORR_WINDOW_DAYS daily closes). A spread whose legs have come
+    #: apart is not a hedge, and its band is fitted to a relationship
+    #: that is gone. Read off both legs' MT5 daily bars; unmeasured
+    #: BLOCKS, as every filter does. Exits are never held back.
+    'corr_on': CORR_ON_DEFAULT,
+    'corr_min': 0.4,
+    'corr_max_drop': 0.3,
+    'corr_recent_days': 15,
     #: No entry signal in the last this-many minutes before the session
     #: cutoff, or after it. 0 = off.
     'cutoff_buffer_min': 20,
@@ -185,12 +234,33 @@ DEFAULT_PARAMS = {
     #: target) or ATR (a multiple of the spread's average true range,
     #: close to close, on the Algo's own candles). ATR sizes itself to
     #: the market: wider when the spread is busy, tighter when quiet.
+    #: Or VOL: a multiple of the spread's DAILY sigma - the larger of
+    #: its recent EWMA (lambda 0.94) and the plain figure over
+    #: VOL_WINDOW_DAYS, from both legs' MT5 daily bars (`B - beta x A`,
+    #: mid). A stop sized to how far the spread really moves in a day,
+    #: not to a share of the margin. No entry until it is measured.
     #: Either way it is measured from break-even and frozen at entry.
     'stop_mode': 'MARGIN',
     'target_mode': 'MARGIN',
     'atr_period': 14,
     'atr_stop_mult': 2.0,
     'atr_target_mult': 1.5,
+    'vol_stop_mult': 2.5,
+    'vol_target_mult': 1.0,
+    #: NO STOP ON A SHUT MARKET'S QUOTE: a STOP (stop loss, z-stop) is
+    #: not taken while this ladder's market is shut - its own hours say
+    #: closed or in the break AND a leg's quote has stopped moving (the
+    #: stale guard). A frozen last quote is not a price, and MT5 refuses
+    #: the close there anyway (10018 Market closed). The breach is held
+    #: and said; it is judged again on the first live quote. A ladder
+    #: with no hours of its own, or a quote that is still ticking, is
+    #: never held. Targets, mean reversion and time stops are never held.
+    'stop_shut_hold': True,
+    #: QUOTE-CONFIRMED STOPS: a stop must be breached on this many
+    #: CONSECUTIVE fresh quotes before it fires; a breach that comes back
+    #: in between is forgotten. 1 = the first quote, as always. Raising
+    #: it DELAYS every stop by that many quotes.
+    'stop_confirm_quotes': 1,
     #: Show the SL <- entry -> TP bar while a position is on.
     'progress_bar': True,
     #: What ONE Algo trade is, in spreads (one spread = the ladder's
@@ -246,7 +316,7 @@ DEFAULT_PARAMS = {
 #: margin. `stop_loss_on` stays one switch for both sides: a stop is a
 #: protection, not a per-side preference.
 SIDE_KEYS = ('stop_mode', 'target_mode', 'stop_loss_pct', 'atr_stop_mult',
-             'atr_target_mult', 'tp_pct')
+             'atr_target_mult', 'tp_pct', 'vol_stop_mult', 'vol_target_mult')
 SIDES = {'SELL': 'sell', 'BUY': 'buy'}
 for _key in SIDE_KEYS:
     for _suffix in SIDES.values():
@@ -279,13 +349,16 @@ def for_side(params, side):
 
 _BOOLS = ('stop_z_on', 'reversion_on', 'time_stop_on', 'stop_loss_on',
           'progress_bar', 'edge_on', 'regime_on', 'prob_on', 'reentry_on',
-          'trend_on')
+          'trend_on', 'calm_on', 'coint_on', 'corr_on', 'stop_shut_hold')
 _INTS = ('timeframe_min', 'length', 'confirm_ticks', 'time_stop_candles',
          'max_trades_day', 'max_losses_row', 'regime_min_crossings',
-         'atr_period')
+         'atr_period', 'corr_recent_days', 'stop_confirm_quotes')
 
 #: How a stop or a target is sized.
-LEVEL_MODES = ('MARGIN', 'ATR')
+LEVEL_MODES = ('MARGIN', 'ATR', 'VOL')
+
+#: The most fresh quotes a stop may be asked to be confirmed on.
+STOP_CONFIRM_MAX = 20
 
 
 #: The directions an entry may take, and the side each one is.
@@ -345,14 +418,33 @@ def clean_params(raw):
                                     100.0)
     if out['trend_lookback_min'] <= 0:
         out['trend_lookback_min'] = DEFAULT_PARAMS['trend_lookback_min']
+    if out['calm_pct'] <= 0:
+        out['calm_pct'] = DEFAULT_PARAMS['calm_pct']
+    if out['calm_days'] <= 0:
+        out['calm_days'] = DEFAULT_PARAMS['calm_days']
+    out['calm_days'] = min(out['calm_days'], CALM_DAYS_MAX)
+    if out['coint_days'] <= 0:
+        out['coint_days'] = DEFAULT_PARAMS['coint_days']
+    out['coint_days'] = min(out['coint_days'], COINT_DAYS_MAX)
+    if out['coint_adf'] >= 0:
+        out['coint_adf'] = DEFAULT_PARAMS['coint_adf']
+    if out['coint_hl_max_h'] <= 0:
+        out['coint_hl_max_h'] = DEFAULT_PARAMS['coint_hl_max_h']
+    out['corr_min'] = min(max(out['corr_min'], -1.0), 1.0)
+    if out['corr_max_drop'] < 0:
+        out['corr_max_drop'] = DEFAULT_PARAMS['corr_max_drop']
+    out['corr_recent_days'] = min(max(out['corr_recent_days'], 5), 60)
     if out['algo_qty'] <= 0:
         out['algo_qty'] = DEFAULT_PARAMS['algo_qty']
     if out['algo_margin'] < 0:
         out['algo_margin'] = 0.0
     out['atr_period'] = max(2, out['atr_period'])
-    for key in ('atr_stop_mult', 'atr_target_mult'):
+    for key in ('atr_stop_mult', 'atr_target_mult', 'vol_stop_mult',
+                'vol_target_mult'):
         if out[key] <= 0:
             out[key] = DEFAULT_PARAMS[key]
+    out['stop_confirm_quotes'] = min(max(out['stop_confirm_quotes'], 1),
+                                     STOP_CONFIRM_MAX)
     # A side's own number that is not above 0 is no override at all -
     # never a stop or target of zero.
     for key in list(out):
@@ -379,7 +471,8 @@ def check_params(raw):
         if key in ('stop_mode', 'target_mode') or \
                 _side_base(key) in ('stop_mode', 'target_mode'):
             if str(value).strip().upper() not in LEVEL_MODES:
-                problems.append(f'{key} {value!r} — choose MARGIN or ATR')
+                problems.append(f'{key} {value!r} — choose MARGIN, ATR or '
+                                f'VOL')
             continue
         try:
             number = float(value)
@@ -404,13 +497,40 @@ def check_params(raw):
                             '100 % of the way back to the mean')
         elif key == 'trend_sigma' and number <= 0:
             problems.append('trend filter sigma must be above 0')
+        elif key == 'calm_pct' and number <= 0:
+            problems.append('calm filter % must be above 0')
+        elif key == 'calm_days' and not 0 < number <= CALM_DAYS_MAX:
+            problems.append(f'calm filter days must be above 0 and at '
+                            f'most {CALM_DAYS_MAX:g}')
+        elif key == 'coint_days' and not 0 < number <= COINT_DAYS_MAX:
+            problems.append(f'cointegration gate days must be above 0 and '
+                            f'at most {COINT_DAYS_MAX:g}')
+        elif key == 'coint_adf':
+            if number >= 0:
+                problems.append('cointegration gate t must be below 0 - '
+                                '-2.86 is 95 % confidence')
+        elif key == 'coint_hl_max_h' and number <= 0:
+            problems.append('cointegration gate half-life must be above 0 '
+                            'hours')
+        elif key == 'corr_min':
+            if not -1 <= number <= 1:
+                problems.append('correlation floor must be between -1 and 1')
+        elif key == 'corr_max_drop' and not 0 <= number <= 2:
+            problems.append('correlation drop must be between 0 and 2')
+        elif key == 'corr_recent_days' and not 5 <= number <= 60:
+            problems.append('correlation recent days must be 5 to 60')
         elif key == 'atr_period' and number < 2:
             problems.append('ATR period must be 2 candles or more')
         elif _side_base(key) is not None and number <= 0:
             problems.append(f'{key.replace("_", " ")} must be above 0 - '
                             f'leave it blank for the ladder\'s own')
-        elif key in ('atr_stop_mult', 'atr_target_mult') and number <= 0:
+        elif key in ('atr_stop_mult', 'atr_target_mult', 'vol_stop_mult',
+                     'vol_target_mult') and number <= 0:
             problems.append(f'{key.replace("_", " ")} must be above 0')
+        elif key == 'stop_confirm_quotes' and \
+                not 1 <= number <= STOP_CONFIRM_MAX:
+            problems.append(f'stop confirm must be 1 to {STOP_CONFIRM_MAX} '
+                            f'quotes - 1 is the first quote')
         elif number < 0:
             problems.append(f'{key} cannot be negative')
     return problems
@@ -426,7 +546,8 @@ def zscore(value, mean, sigma):
 _POSITION_DISPLAY = ('quantity', 'opened_at', 'age_sec', 'source',
                      'entry_atr', 'stop_mode', 'target_mode',
                      'tp_money', 'sl_money', 'atr_stop_mult',
-                     'atr_target_mult',
+                     'atr_target_mult', 'entry_sigma', 'vol_stop_mult',
+                     'vol_target_mult',
                      'leg_a_side', 'leg_a_entry', 'leg_a_now',
                      'leg_b_side', 'leg_b_entry', 'leg_b_now',
                      # Fills read as one position (`combined.py`): the
@@ -505,6 +626,9 @@ class AlgoSignal:
         #: Re-entry: which sides have stretched to the entry z and are
         #: waiting for the spread to come back inside.
         self._armed = {'BUY': False, 'SELL': False}
+        #: Quote-confirmed stops: position id -> the fresh quotes in a
+        #: row its stop has been breached on.
+        self._breaches = {}
 
     def evaluate(self, now, md, stats, positions=(), gates=None):
         """What the Algo says, and what it decided on this call.
@@ -565,6 +689,8 @@ class AlgoSignal:
         self._known = current
         for gone in set(self._exits_live) - current:
             del self._exits_live[gone]
+        for gone in set(self._breaches) - current:
+            del self._breaches[gone]
 
         fresh = self._fresh_quote(md)
         # A price the feed guards hold back - a stale leg, a spread that
@@ -579,7 +705,8 @@ class AlgoSignal:
         self._count(body, fresh, trusted)
 
         for pos in positions:
-            body['positions'].append(self._judge_exit(now, md, pos, body))
+            body['positions'].append(self._judge_exit(now, md, pos, body,
+                                                      fresh))
 
         if self._cooldown_until is not None and now < self._cooldown_until:
             body['cooldown_sec'] = self._cooldown_until - now
@@ -777,8 +904,59 @@ class AlgoSignal:
 
     # -- exit -------------------------------------------------------------
 
-    def _judge_exit(self, now, md, pos, body):
-        """Should THIS position come off, and why. Never gated."""
+    #: The exits that are STOPS: a price that has gone against the trade.
+    STOPS = ('STOP_LOSS', 'Z_STOP')
+
+    def _stop_held(self, md, pos, due, closing, sl, fresh):
+        """Why a STOP that is breached is not taken on THIS quote, in
+        words, or None (take it). Never anything but a stop: `due` is
+        every exit that applies, and only the stops in it are held."""
+        p = self.params
+        pid = pos['position_id']
+        stop = next((r for r in due if r in self.STOPS), None)
+        if stop is None:
+            self._breaches.pop(pid, None)    # a breach that came back
+            return None
+        where = (f'({closing:.4f} against {sl:.4f})'
+                 if stop == 'STOP_LOSS' and closing is not None
+                 and sl is not None else '(z-stop)')
+        shut = (md or {}).get('session_closed')
+        if p['stop_shut_hold'] and shut:
+            # Not counted either: a frozen quote confirms nothing.
+            self._breaches.pop(pid, None)
+            return (f'stop breached {where} on a quote while the market '
+                    f'is shut - {shut}. It is judged again on the first '
+                    f'live quote')
+        need = p['stop_confirm_quotes']
+        if need <= 1:
+            self._breaches.pop(pid, None)
+            return None
+        seen = self._breaches.get(pid)
+        # The first breach is one quote; after it, only a NEW quote is
+        # another - the same one polled again confirms nothing.
+        seen = 1 if seen is None else seen + (1 if fresh else 0)
+        self._breaches[pid] = seen
+        if seen >= need:
+            return None
+        return (f'stop breached {where} on {seen} of {need} fresh quotes '
+                f'in a row - it fires on quote {need} if still breached')
+
+    def _judge_exit(self, now, md, pos, body, fresh=True):
+        """Should THIS position come off, and why. Never gated - with two
+        exceptions, both on a STOP (stop loss, z-stop) only, and both
+        said on the panel (`stop_held`):
+
+        - `stop_shut_hold`: while the market is shut (`md
+          ['session_closed']`: the ladder's own hours say closed or in
+          its break AND a leg's quote has stopped moving), a stop breach
+          is held; it is judged again on the first live quote.
+        - `stop_confirm_quotes` above 1: the breach must be seen on that
+          many fresh quotes in a row.
+
+        A held stop never holds a target, a mean reversion or a time
+        stop: the next of those that applies is still taken. With the
+        defaults (hold on a shut market only, 1 quote) a stop on an open
+        market fires on the first quote, as it always has."""
         p = self.params
         side = pos.get('side')
         closing = (md or {}).get('short_spread' if side == 'BUY'
@@ -799,26 +977,32 @@ class AlgoSignal:
         for name in _POSITION_DISPLAY:
             if name in pos:
                 row[name] = pos[name]
-        reason = None
+        # Every exit that applies, in the order they always ranked.
+        due = []
         if closing is not None and sl is not None and (
                 closing <= sl if side == 'BUY' else closing >= sl):
-            reason = 'STOP_LOSS'
-        elif closing is not None and tp is not None and (
+            due.append('STOP_LOSS')
+        if closing is not None and tp is not None and (
                 closing >= tp if side == 'BUY' else closing <= tp):
-            reason = 'PROFIT_TARGET'
-        elif p['stop_z_on'] and z_close is not None and (
+            due.append('PROFIT_TARGET')
+        if p['stop_z_on'] and z_close is not None and (
                 z_close <= -p['stop_z'] if side == 'BUY'
                 else z_close >= p['stop_z']):
-            reason = 'Z_STOP'
-        elif p['reversion_on'] and z_close is not None and be is not None \
+            due.append('Z_STOP')
+        if p['reversion_on'] and z_close is not None and be is not None \
                 and closing is not None and (
                     (z_close >= 0 and closing >= be) if side == 'BUY'
                     else (z_close <= 0 and closing <= be)):
-            reason = 'MEAN_REVERSION'
-        elif p['time_stop_on'] and pos.get('opened_at') is not None and (
+            due.append('MEAN_REVERSION')
+        if p['time_stop_on'] and pos.get('opened_at') is not None and (
                 now - float(pos['opened_at'])
                 >= p['time_stop_candles'] * p['timeframe_min'] * 60.0):
-            reason = 'TIME_STOP'
+            due.append('TIME_STOP')
+        held = self._stop_held(md, pos, due, closing, sl, fresh)
+        if held:
+            row['stop_held'] = held
+            due = [r for r in due if r not in self.STOPS]
+        reason = due[0] if due else None
         row['exit'] = reason
         if reason is None:
             self._exits_live.pop(pos['position_id'], None)

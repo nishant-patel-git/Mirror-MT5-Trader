@@ -394,6 +394,8 @@ class Store:
         # by the same arithmetic, and survive a restart.
         ('signal_events', 'entry_margin', 'REAL'),
         ('signal_events', 'entry_atr', 'REAL'),
+        # ...and the spread's daily sigma, for a VOL stop or target.
+        ('signal_events', 'entry_sigma', 'REAL'),
         # WHICH ACCOUNT, AT WHICH BROKER, each leg was on when the signal
         # was recorded, and whether the edge filter was switched on: a
         # row has to say what it was measured against.
@@ -429,12 +431,19 @@ class Store:
         ('positions', 'entry_atr', 'REAL'),
         # The bid-ask round turn (spread points) frozen at first pricing.
         ('positions', 'entry_width', 'REAL'),
+        # The spread's daily sigma frozen at first pricing (VOL levels).
+        ('positions', 'entry_sigma', 'REAL'),
         # JSON: the break-even, take-profit and stop this position was
         # last judged against, and which setting produced each. NULL on
         # every row closed before it was kept, which is why the Analysis
         # tab says a trade's exit "was not recorded" rather than
         # inventing a level for it.
         ('positions', 'exit_levels', 'TEXT'),
+        # JSON: which sides the live Algo was ARMED on when its warm-up
+        # was last saved - carried over a restart with the warm-up, so an
+        # update does not lose a stretch that is coming back. NULL on a
+        # row saved before it was kept: nothing armed.
+        ('algo_warmup', 'armed', 'TEXT'),
     )
 
     #: Rows to clear when a column is added for the first time, because
@@ -496,9 +505,10 @@ class Store:
                     closed_at, close_reason, realized_pnl, entry_slippage,
                     exit_slippage, click_to_on_ms, naked_ms, leg_a, leg_b,
                     source, entry_margin, peak_pnl, peak_min, trough_pnl,
-                    trough_min, entry_atr, exit_levels, entry_width)
+                    trough_min, entry_atr, exit_levels, entry_width,
+                    entry_sigma)
                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,
-                           ?,?)""",
+                           ?,?,?)""",
                 (row['position_id'], row['pair_key'], row['side'],
                  row['quantity'], row['entry_spread'], row['exit_spread'],
                  row['spread_units'], row['order_type'], row['opened_at'],
@@ -512,7 +522,7 @@ class Store:
                  row.get('entry_atr'),
                  json.dumps(row['exit_levels'])
                  if row.get('exit_levels') else None,
-                 row.get('entry_width')))
+                 row.get('entry_width'), row.get('entry_sigma')))
         return position
 
     def remember_tickets(self, rows):
@@ -799,19 +809,38 @@ class Store:
                 f'bucket, close, source) VALUES (?,?,?,?,?,?)', rows)
         return len(rows)
 
-    def save_warmup(self, pair_key, live_sec, at):
+    def save_warmup(self, pair_key, live_sec, at, armed=None):
         with self._connect() as connection:
             connection.execute(
-                'INSERT OR REPLACE INTO algo_warmup (pair_key, live_sec, at) '
-                'VALUES (?,?,?)', (pair_key, float(live_sec), float(at)))
+                'INSERT OR REPLACE INTO algo_warmup (pair_key, live_sec, at, '
+                'armed) VALUES (?,?,?,?)',
+                (pair_key, float(live_sec), float(at),
+                 None if armed is None else json.dumps(armed)))
 
     def warmup(self, pair_key):
         """(live_sec, at) last saved for this ladder, or None."""
+        saved = self.warmup_state(pair_key)
+        return None if saved is None else (saved['live_sec'], saved['at'])
+
+    def warmup_state(self, pair_key):
+        """{'live_sec', 'at', 'armed'} last saved for this ladder, or
+        None. `armed`: {'SELL': bool, 'BUY': bool}, all False when the
+        row was saved before arming was kept."""
         with self._connect() as connection:
             row = connection.execute(
-                'SELECT live_sec, at FROM algo_warmup WHERE pair_key = ?',
-                (pair_key,)).fetchone()
-        return None if row is None else (row['live_sec'], row['at'])
+                'SELECT live_sec, at, armed FROM algo_warmup '
+                'WHERE pair_key = ?', (pair_key,)).fetchone()
+        if row is None:
+            return None
+        try:
+            armed = json.loads(row['armed']) if row['armed'] else {}
+        except (TypeError, ValueError):
+            armed = {}
+        if not isinstance(armed, dict):
+            armed = {}
+        return {'live_sec': row['live_sec'], 'at': row['at'],
+                'armed': {'SELL': bool(armed.get('SELL')),
+                          'BUY': bool(armed.get('BUY'))}}
 
     def clear_warmup(self, pair_key):
         with self._connect() as connection:
@@ -927,7 +956,7 @@ class Store:
                       'leg_b_side', 'leg_b_entry', 'entry_margin',
                       'entry_atr', 'decided_by', 'leg_a_account',
                       'leg_a_broker', 'leg_b_account', 'leg_b_broker',
-                      'edge_on', 'armed_spread')
+                      'edge_on', 'armed_spread', 'entry_sigma')
 
     def save_signal(self, row):
         """Write a signal, or update the one `row['id']` names.

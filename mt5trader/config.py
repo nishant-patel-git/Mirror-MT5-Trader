@@ -345,6 +345,10 @@ DEFAULT_SETTINGS = {
     #: on the screen and one wrong sign in a swap field is all it takes
     #: to display a licence to print money.
     'CARRY_RATE_PCT': None,
+    #: Days before a leg's expiry (typed, or MT5's own) that the Algo
+    #: window turns it red and its title says EXPIRES - brokers switch
+    #: an expiring contract to close-only before its date. Display only.
+    'EXPIRY_WARN_DAYS': 10,
 
     # --- housekeeping -------------------------------------------------
     'RECONCILE_INTERVAL_SEC': 20.0,

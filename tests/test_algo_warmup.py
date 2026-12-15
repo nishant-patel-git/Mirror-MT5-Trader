@@ -230,3 +230,91 @@ def test_switching_it_off_starts_it_again(config, pair, legs, tmp_path):
     second = restart_engine(config, legs, store, clock)
     second.set_algo(pair.key, 'NONE')
     assert store.warmup(pair.key) is None
+
+
+# -- the ARMING carries over with it ----------------------------------------
+
+def _armed_restart(config, legs, store, clock):
+    """A restart, read the moment the Algo is back on - before a price
+    has had a chance to arm or disarm anything."""
+    coordinator = Coordinator(config, legs, sleep=lambda s: None,
+                              clock=clock, store=store)
+    coordinator.start()
+    coordinator.poll_once()
+    assert coordinator.set_algo(pair_of(config).key, 'ALGO', mode='LIVE',
+                                confirmed=True)['ok']
+    return coordinator.algos._runs[pair_of(config).key].signal._armed
+
+
+def _armed_then_restarted(config, legs, tmp_path, gap_sec):
+    store, clock, _sec = warmed(config, legs, tmp_path)
+    pair = pair_of(config)
+    pair.algo_params['reentry_on'] = True
+    first = restart_engine(config, legs, store, clock)
+    body = stretch(first, legs, pair)
+    # Armed by the stretch, not entered: with re-entry it waits for the
+    # way back in.
+    assert body['armed'] == {'SELL': True, 'BUY': False}, body['armed']
+    assert first.book.positions(pair.key) == []
+    # Written down the moment it changed - not WARMUP_SAVE_SEC later.
+    assert store.warmup_state(pair.key)['armed'] == {'SELL': True,
+                                                      'BUY': False}
+    clock.now += gap_sec
+    return _armed_restart(config, legs, store, clock)
+
+
+def test_an_armed_side_is_still_armed_after_a_quick_restart(config, pair,
+                                                            legs, tmp_path):
+    """ETH vs BTC on the source desk, 23 Nov: H to L armed, the desk
+    restarted for an update, the spread came back - and nothing, because
+    the arming was in memory only. It is saved the moment it changes,
+    and comes back with the warm-up."""
+    assert _armed_then_restarted(config, legs, tmp_path, 120) == {
+        'SELL': True, 'BUY': False}
+
+
+def test_the_CONTROL_after_a_long_gap_the_arming_is_gone(config, pair, legs,
+                                                         tmp_path):
+    """Past the warm-up's carry window (15 min) nothing armed comes
+    back: a stretch that old is not the one on the screen."""
+    assert _armed_then_restarted(config, legs, tmp_path, 20 * 60) == {
+        'SELL': False, 'BUY': False}
+
+
+def test_switching_the_Algo_off_forgets_the_arming(config, pair, legs,
+                                                   tmp_path):
+    store, clock, _sec = warmed(config, legs, tmp_path)
+    pair.algo_params['reentry_on'] = True
+    first = restart_engine(config, legs, store, clock)
+    stretch(first, legs, pair)
+    assert store.warmup_state(pair.key)['armed']['SELL'] is True
+    first.set_algo(pair.key, 'NONE')
+    assert store.warmup_state(pair.key) is None
+    assert _armed_restart(config, legs, store, clock) == {'SELL': False,
+                                                         'BUY': False}
+
+
+def test_a_warm_up_saved_before_arming_was_kept_reads_as_unarmed(tmp_path):
+    from mt5trader.database import Store
+    store = Store(str(tmp_path / 'trader.db'))
+    store.save_warmup('K', 300.0, 1000.0)
+    assert store.warmup_state('K')['armed'] == {'SELL': False, 'BUY': False}
+    assert store.warmup('K') == (300.0, 1000.0)
+
+
+def test_an_old_warmup_table_gains_the_armed_column(tmp_path):
+    """A journal made before the arming was kept: the column is added,
+    the saved warm-up still reads, and reads unarmed."""
+    import sqlite3
+    from mt5trader.database import Store
+    path = str(tmp_path / 'old.db')
+    with sqlite3.connect(path) as connection:
+        connection.execute('CREATE TABLE algo_warmup (pair_key TEXT PRIMARY '
+                           'KEY, live_sec REAL NOT NULL, at REAL NOT NULL)')
+        connection.execute("INSERT INTO algo_warmup VALUES ('K', 120, 5)")
+    store = Store(path)
+    assert store.warmup_state('K') == {'live_sec': 120.0, 'at': 5.0,
+                                       'armed': {'SELL': False,
+                                                 'BUY': False}}
+    store.save_warmup('K', 130.0, 6.0, {'SELL': False, 'BUY': True})
+    assert store.warmup_state('K')['armed'] == {'SELL': False, 'BUY': True}

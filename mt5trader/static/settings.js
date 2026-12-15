@@ -452,6 +452,13 @@
       '<div class="hint">A pair is only as good as its worse leg. 0 ' +
       'turns the guard off — it can withhold an order, never a close.' +
       '</div>');
+    html += field('Expiry warning (days)',
+      '<input class="s-expiry-warn" type="number" min="0" step="1" value="' +
+      escape(settings.EXPIRY_WARN_DAYS) + '">' +
+      '<div class="hint">A leg this close to its expiry (typed, or MT5\u2019s ' +
+      'own) turns red in the Algo window and its title says EXPIRES. ' +
+      'Brokers make an expiring contract close-only before its date. ' +
+      'Display only.</div>');
     html += '</div>';
 
     // What a trade COSTS — and therefore where it gets out — is NOT
@@ -1101,7 +1108,8 @@
       ROW_HEIGHT_PX: number('.s-rowheight'),
       COMMAND_POLL_SEC: number('.s-drain'),
       REPEG_DEAD_BAND_TICKS: number('.s-repeg'),
-      MAX_QUOTE_AGE_SEC: number('.s-stale')
+      MAX_QUOTE_AGE_SEC: number('.s-stale'),
+      EXPIRY_WARN_DAYS: number('.s-expiry-warn')
     };
     return api('/api/settings',
                {method: 'POST', headers: {'Content-Type': 'application/json'},
