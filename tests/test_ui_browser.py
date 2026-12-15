@@ -8257,3 +8257,190 @@ def test_scrolled_back_the_now_readout_is_still_now(page):
         assert page.errors == []
     finally:
         close_chart(page)
+
+
+# --- Ported from Stat_Arb_W3 / IBKR_StatArb: the Analysis additions ------
+
+PORT_JOURNAL = """
+        const trip = (pid, no, source, pnl, note) => ({position_id: pid,
+          trade_no: no, pair_key: 'A|B', side: 'SELL', source: source,
+          closed_at: 1762600000 + no, quantity: 1.0, exit_reason: 'target',
+          exit: {}, entry_spread: 71.0, exit_spread: 70.5, held_sec: 900,
+          entry_z: 2.6, exit_z: 0.4, leg_a: {side: 'BUY', entry: 101.1},
+          leg_b: {side: 'SELL', entry: 115.5}, pnl: pnl, cum_pnl: pnl,
+          gross_pnl: pnl + 10, costs_pct_gross: pnl > 0 ? 12.5 : null,
+          note: note || '', note_at: note ? 1762700000 : null});
+"""
+
+
+def show_port_analysis(page, who=''):
+    page.evaluate("""(who) => {
+        const s = window.MT5Trader.state;
+        s.open = ['monitor:'];
+        s.monitorTab = 'analysis';
+        s.analysisWho = who;
+        s.analysisPnl = 'show';
+        s.notes = {};
+        """ + PORT_JOURNAL + """
+        s.analysis = {ok: true, names: {'A|B': 'Oil basis'},
+          summary: {count: 2, closed: 2, net_pnl: 60.0},
+          drawdown: {}, calibration: {}, shadow: {}, excursion: [],
+          signals: [], signal_tally: {},
+          who: {ALGO: {count: 1, closed: 1, won: 1, win_rate: 100.0,
+                       net: 70.0, on_margin: 1.75},
+                MANUAL: {count: 1, closed: 1, won: 0, win_rate: 0.0,
+                         net: -10.0, on_margin: -0.25}},
+          performance: {days: 30, twr: 1.25, monthly: 1.27,
+                        annual_pace: 16.3, annualised: null, sharpe: 2.41,
+                        sharpe_se: 1.1, sortino: 3.9, volatility: 6.2,
+                        max_dd_pct: 0.8, profit_factor: 8.0, payoff: 7.0,
+                        median_trade: 30.0, start_equity: 10000},
+          journal: [trip('P2', 2, 'ALGO', 70.0, 'Clean reversion.'),
+                    trip('P1', 1, 'MANUAL', -10.0)]};
+        s.analysisAt = Date.now();
+        window.MT5Trader.render();
+    }""", who)
+    page.wait_for_selector('.monitor .an-journal', timeout=WAIT)
+
+
+def test_the_journal_tags_who_traded_and_filters_by_it(page):
+    """W3 a8fc92e: the Algo's book and the trader's side by side, and the
+    journal narrowed to one of them on request."""
+    page.errors.clear()
+    show_port_analysis(page)
+    assert page.locator('.monitor .an-journal .who-tag.who-algo').count() == 1
+    assert page.locator(
+        '.monitor .an-journal .who-tag.who-manual').count() == 1
+    bar = page.text_content('.monitor .an-who-bar')
+    assert 'ALGO 1 trade, 1 won (100.0%)' in bar
+    assert '+1.75% on margin' in bar
+    # Algo only: the manual trade is not listed.
+    page.select_option('.monitor .an-who', 'ALGO')
+    page.wait_for_function(
+        "() => document.querySelectorAll('.monitor .an-journal tbody tr')"
+        ".length === 1", timeout=WAIT)
+    assert page.locator(
+        '.monitor .an-journal .who-tag.who-manual').count() == 0
+    # CONTROL: every trade again lists both.
+    page.select_option('.monitor .an-who', '')
+    page.wait_for_function(
+        "() => document.querySelectorAll('.monitor .an-journal tbody tr')"
+        ".length === 2", timeout=WAIT)
+    assert page.errors == []
+
+
+def test_the_journal_says_what_costs_took_out_of_the_gross(page):
+    """W3 5e2e988: commission and swap as a share of the gross - and a
+    trade whose move lost has no share to show: a dash, not 0."""
+    page.errors.clear()
+    show_port_analysis(page)
+    text = page.text_content('.monitor .an-journal')
+    assert 'Costs % of gross' in text and '12.5%' in text
+    manual = page.locator('.monitor .an-journal tbody tr', has_text='#1')
+    assert '—' in manual.text_content()
+    assert page.errors == []
+
+
+def test_the_analysis_page_shows_the_return_its_pace_and_sharpe(page):
+    """W3 1d0cbb3: time-weighted return, its monthly and annual pace,
+    Sharpe with its standard error, and Sortino."""
+    page.errors.clear()
+    show_port_analysis(page)
+    text = page.text_content('.monitor .an-perf')
+    for word in ('Return (30 days)', '+1.25%', 'Monthly, compounded',
+                 '+1.27%', 'Annualised', '+16.3%', 'Sharpe', '2.41',
+                 '±1.10', 'Sortino', '3.90', '6.2%', '8.00'):
+        assert word in text, word
+    # Unmeasured is a dash, never a 0.
+    page.evaluate("""() => {
+        const s = window.MT5Trader.state;
+        s.analysis.performance = {};
+        s.analysisAt = Date.now();
+        window.MT5Trader.render();
+    }""")
+    page.wait_for_function(
+        "() => document.querySelector('.monitor .an-perf')"
+        ".textContent.indexOf('2.41') < 0", timeout=WAIT)
+    assert '0.00' not in page.text_content('.monitor .an-perf')
+    assert page.errors == []
+
+
+def test_a_note_is_written_kept_and_shown_on_the_trade(page):
+    """W3 eaa443c/5cf96f4: the trader's own note on a trade, in a box of
+    its own, saved with the desk's record."""
+    page.errors.clear()
+    show_port_analysis(page)
+    page.evaluate("""() => {
+        window.__noteSent = null;
+        window.__realFetchNote = window.fetch;
+        window.fetch = (url, opts) => {
+            if (String(url).indexOf('/api/trade-note') >= 0) {
+                window.__noteSent = JSON.parse(opts.body);
+                return Promise.resolve(new Response(JSON.stringify({ok: true,
+                    position_id: 'P1', note: window.__noteSent.note,
+                    note_at: 1762800000}),
+                    {headers: {'Content-Type': 'application/json'}}));
+            }
+            return window.__realFetchNote(url, opts);
+        };
+    }""")
+    try:
+        # The trade with a note shows it; the one without offers to add.
+        assert 'Clean reversion.' in page.text_content(
+            '.monitor .an-journal .an-note-btn.has')
+        page.click('.monitor .an-journal .an-note-btn:not(.has)')
+        page.wait_for_selector('#note-box .nb-text', timeout=WAIT)
+        page.fill('#note-box .nb-text', 'Chased the entry.')
+        page.click('#note-box .nb-save')
+        page.wait_for_selector('#note-box', state='detached', timeout=WAIT)
+        assert page.evaluate('() => window.__noteSent') == {
+            'position_id': 'P1', 'note': 'Chased the entry.'}
+        page.wait_for_function(
+            "() => document.querySelectorAll("
+            "'.monitor .an-journal .an-note-btn.has').length === 2",
+            timeout=WAIT)
+        # CONTROL: closing the box unsaved sends nothing.
+        page.evaluate('() => { window.__noteSent = null; }')
+        page.click('.monitor .an-journal .an-note-btn.has >> nth=0')
+        page.wait_for_selector('#note-box .nb-view', timeout=WAIT)
+        page.click('#note-box .nb-cancel')
+        page.wait_for_selector('#note-box', state='detached', timeout=WAIT)
+        assert page.evaluate('() => window.__noteSent') is None
+    finally:
+        page.evaluate('() => { window.fetch = window.__realFetchNote; }')
+    assert page.errors == []
+
+
+def test_the_analysis_backtest_takes_a_window(page):
+    """IBKR 0a19e4e: the backtest over a From/To window of the trader's
+    choosing, on the broker's clock."""
+    page.errors.clear()
+    show_port_analysis(page)
+    assert page.locator('.monitor .an-bt-from').count() == 1
+    assert page.locator('.monitor .an-bt-to').count() == 1
+    assert page.errors == []
+
+
+def test_a_position_says_how_long_it_has_been_on(page):
+    """IBKR f4b04fd: 'In position' - how long since it was entered."""
+    publisher = page.paths['publisher']
+    publisher.positions = [{
+        'position_id': 'P1', 'side': 'BUY', 'quantity': 1,
+        'entry_spread': 59.11, 'spread_units': 10, 'order_type': 'MARKET',
+        'opened_at': time.time() - (3 * 3600 + 14 * 60 + 5),
+        'leg_a': None, 'leg_b': None, 'net_pnl': None, 'gross_pnl': None,
+        'closing_spread': None}]
+    try:
+        publisher.publish()
+        page.evaluate("""() => {
+            const s = window.MT5Trader.state;
+            s.open = ['monitor:']; s.monitorTab = 'positions';
+            window.MT5Trader.render();
+        }""")
+        page.wait_for_selector('.monitor td.in-position', timeout=WAIT)
+        assert 'In position' in page.text_content('.monitor thead')
+        assert page.text_content(
+            '.monitor td.in-position').strip() == '3h 14m'
+    finally:
+        publisher.positions = None
+        publisher.publish()

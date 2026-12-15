@@ -604,6 +604,36 @@ def create_app(status_path='status.json', command_path='commands.jsonl',
                 continue
         return (round(total, 2), 'balance') if total > 0 else (0.0, None)
 
+    def attach_notes(db, body):
+        """Each journal row's note from the trader, where there is one,
+        and when it was saved."""
+        try:
+            notes = db.notes(with_time=True)
+        except Exception as e:
+            logging.error('trade notes could not be read: %s', e)
+            return
+        for row in body.get('journal') or ():
+            note, at = notes.get(str(row.get('position_id'))) or ('', None)
+            row['note'], row['note_at'] = note, at
+
+    def period_of(positions, start, capital, capital_source):
+        """(period start, equity at the start) for the time-weighted
+        return: the window's own start (or, the whole record, the first
+        trade's opening), and the equity then - the capital as set, or,
+        where the capital IS the balance read now, that balance less
+        everything closed since the period began."""
+        period_start = start
+        if period_start is None:
+            opened = [p.get('opened_at') for p in positions
+                      if p.get('opened_at')]
+            period_start = min(opened) if opened else None
+        equity = capital
+        if capital and capital_source == 'balance':
+            closed = sum(float(p.get('realized_pnl') or 0.0)
+                         for p in positions if p.get('closed_at') is not None)
+            equity = capital - closed
+        return period_start, (equity if equity and equity > 0 else None)
+
     def attach_costs(db, body, positions, now):
         """TRADE NO over the whole record, and WHAT EACH ROUND TRIP COST -
         the bid-ask, and MT5's own commission, swap and fee from the
@@ -650,9 +680,35 @@ def create_app(status_path='status.json', command_path='commands.jsonl',
         names = {key: (pair or {}).get('name') or key
                  for key, pair in (raw.get('pairs') or {}).items()}
         capital, capital_source = desk_capital(raw)
-        body = analysis.report(positions, events, now=now, capital=capital)
+        period_start, start_equity = period_of(positions, start, capital,
+                                               capital_source)
+        body = analysis.report(positions, events, now=now, capital=capital,
+                               start_equity=start_equity,
+                               period_start=period_start)
         body.setdefault('summary', {})['capital_source'] = capital_source
         attach_costs(db, body, positions, now)
+        attach_notes(db, body)
+        # VOLUME over the report's period, opening and closing deals
+        # apart, from the broker's own deals.
+        try:
+            since = period_start if period_start is not None else now
+            deals = db.fills(pair_key=pair_key, ours_only=True,
+                             since_ms=int((since - 86400.0) * 1000),
+                             limit=200000)
+            offset = next((float(f['server_offset_s']) for f in deals
+                           if f.get('server_offset_s') is not None), 0.0)
+            sizes = analysis.contract_sizes(
+                (status() or {}).get('pairs'),
+                db.positions_between(now - 400 * 86400.0, None))
+            volume = analysis.notional_traded(
+                deals, sizes, now, date='period',
+                date_ms=(int((since + offset) * 1000),
+                         int((now + offset) * 1000) + 1))
+            body['volume'] = dict(volume['total'].get('date') or {},
+                                  window=[since, now])
+        except Exception as e:
+            logging.error('volume could not be read: %s', e)
+            body['volume'] = None
         folder = os.path.dirname(os.path.abspath(config_path))
         pnl = request.args.get('pnl') or 'show'
 
@@ -715,10 +771,14 @@ def create_app(status_path='status.json', command_path='commands.jsonl',
         names = {key: (pair or {}).get('name') or key
                  for key, pair in (raw.get('pairs') or {}).items()}
         capital, capital_source = desk_capital(raw)
+        period_start, start_equity = period_of(positions, start, capital,
+                                               capital_source)
         body = analysis.report(positions, events, shadows, excursions, now,
-                               capital=capital)
+                               capital=capital, start_equity=start_equity,
+                               period_start=period_start)
         body.setdefault('summary', {})['capital_source'] = capital_source
         attach_costs(db, body, positions, now)
+        attach_notes(db, body)
         try:
             zone_days = float(request.args.get('zone_days', 1))
         except ValueError:
@@ -804,6 +864,24 @@ def create_app(status_path='status.json', command_path='commands.jsonl',
                             signals=signals.journal(signal_rows),
                             signal_days=signal_days,
                             signal_tally=signals.tally(signal_rows)))
+
+    @app.post('/api/trade-note')
+    def api_trade_note():
+        """The trader's note on one closed trade - why it won or lost.
+        Stored with the desk's record; an empty note removes it. A note
+        only: nothing is sent, nothing on the trade changes."""
+        db = store()
+        if db is None:
+            return jsonify({'ok': False,
+                            'error': 'the database could not be opened'}), 503
+        payload = request.get_json(silent=True) or {}
+        position_id = str(payload.get('position_id') or '').strip()
+        if not position_id or db.position(position_id) is None:
+            return jsonify({'ok': False, 'error': 'no such trade'}), 404
+        note = db.set_note(position_id, payload.get('note'))
+        return jsonify({'ok': True, 'position_id': position_id,
+                        'note': note,
+                        'note_at': time.time() if note else None})
 
     @app.get('/api/position/<position_id>')
     def api_position(position_id):

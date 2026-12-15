@@ -67,6 +67,37 @@ def priced(tick):
     except (TypeError, ValueError, AttributeError):
         return False
 
+def backtest_window(start, end, now, offset_sec):
+    """(from, to) epoch seconds for a backtest window given as
+    'YYYY-MM-DDTHH:MM' on the BROKER's clock - the clock MT5's own charts
+    are drawn on - with `offset_sec` the broker's measured offset from
+    UTC. A blank end is now. Refused in words, never guessed: a window
+    with no start, one that is not a date and time, one that ends before
+    it starts, and one asked for while the broker's clock is unmeasured.
+    """
+    import datetime as _dt
+    if not start:
+        raise ValueError('the window needs a start (broker time)')
+    if offset_sec is None:
+        raise ValueError('the broker\'s clock is not measured yet, so a '
+                         'window on it cannot be placed - try the last N '
+                         'days, or again in a moment')
+
+    def read(text, what):
+        try:
+            moment = _dt.datetime.fromisoformat(str(text).strip())
+        except ValueError:
+            raise ValueError(f'the window {what} {text!r} is not a date and '
+                             f'time (YYYY-MM-DD HH:MM, broker time)')
+        moment = moment.replace(tzinfo=_dt.timezone.utc)
+        return moment.timestamp() - float(offset_sec)
+    begin = read(start, 'start')
+    finish = read(end, 'end') if end else float(now)
+    if finish <= begin:
+        raise ValueError('the window ends before it starts')
+    return begin, finish
+
+
 class Coordinator:
     def __init__(self, config, legs, status_path='status.json',
                  clock=time.time, sleep=time.sleep,
@@ -2398,7 +2429,8 @@ class Coordinator:
         out['candles'] = len(answer.get('candles') or ())
         return out
 
-    def algo_backtest(self, pair_key, days=5, compare=True):
+    def algo_backtest(self, pair_key, days=5, compare=True, start=None,
+                      end=None):
         """Replay `days` of MT5's own 15-minute bars through this
         ladder's Algo, with its settings — and, beside it, the same run
         with re-entry and the trend filter off, so what they change is
@@ -2409,9 +2441,27 @@ class Coordinator:
         pair = self.config.pairs.get(pair_key)
         if pair is None:
             return {'ok': False, 'reason': f'no pair {pair_key}'}
+        window = None
+        if start or end:
+            # A WINDOW on the broker's clock, e.g. the one on an MT5
+            # chart. The history reaches back a day before it, so the
+            # Algo's band and arming are warm when the window opens - as
+            # they would have been live.
+            try:
+                window = backtest_window(start, end, self.clock(),
+                                         self._offset_of(pair.account_a))
+            except ValueError as e:
+                return {'ok': False, 'reason': str(e)}
+            days = int((self.clock() - window[0]) // 86400) + 2
+            if days > 30:
+                return {'ok': False, 'reason': 'the window starts more than '
+                                               '30 days back - MT5 history '
+                                               'is read up to 30 days'}
         days = max(1, min(int(days or 5), 30))
         params = algo_module.params_for(pair)
         rows, note = self.algos.history(pair, days)
+        if window is not None and rows:
+            rows = [r for r in rows if r[0] < window[1]]
         if not rows:
             return {'ok': False, 'reason': note or 'no history from MT5'}
         md = self.market.get(pair_key)
@@ -2468,13 +2518,34 @@ class Coordinator:
         offset = self._offset_of(pair.account_a)
         result = backtest.run(rows, params, width, cost_in, levels, offset,
                               cutoff)
+        tf = params['timeframe_min'] * 60.0
+
+        def windowed(run):
+            # Only trades ENTERED inside the window; the candles before
+            # it warmed the Algo up and are not counted.
+            if window is None:
+                return run
+            inside = [r for r in rows if r[0] >= window[0]]
+            trades = [t for t in run['trades']
+                      if window[0] <= (t.get('opened_at') or 0) < window[1]]
+            return dict(run, trades=trades,
+                        summary=backtest.summarise(trades, inside, tf))
+        result = windowed(result)
+        # Each trade's worst and best point along the way, in money at k.
+        backtest.excursions(result['trades'], rows, k, qty)
         answer = {'ok': True, 'pair': pair_key, 'days': days,
-                  'width': width, 'levels': levels, **result}
+                  'width': width, 'levels': levels, 'k': k, 'qty': qty,
+                  **result}
+        if window is not None:
+            answer['window'] = {'from': window[0], 'to': window[1],
+                                'clock': '(broker time)',
+                                'offset_sec': offset,
+                                'timeframe_min': params['timeframe_min']}
         if compare:
             plain = dict(params, reentry_on=False, trend_on=False)
-            answer['without_protections'] = backtest.run(
+            answer['without_protections'] = windowed(backtest.run(
                 rows, plain, width, cost_in, levels, offset,
-                cutoff)['summary']
+                cutoff))['summary']
         return answer
 
     def _algo_stop_points(self, pair, quantity, units, margin=None,

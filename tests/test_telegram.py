@@ -965,7 +965,7 @@ def test_a_position_that_opens_is_a_trade_entry(bot):
     watch(bot)                                   # bearings: flat
     holding(bot)
     [told] = watch(bot)
-    assert '<b>TRADE ENTRY  ·  H to L Oil</b>' in told
+    assert '<b>TRADE ENTRY  ·  ALGO  ·  H to L Oil</b>' in told
     # Stat_Arb_W3's rows, in W3's order.
     in_order(told, ['ID</b>  <code>#P7', 'Entry Time', 'Leg A Lots',
                     'Notional', 'Margin Req', 'Leg A Entry</b>  <code>$89.0800',
@@ -989,7 +989,7 @@ def test_a_position_that_closes_is_a_trade_exit_with_its_analysis(bot):
                               'entry_z': 1.49, 'exit_z': -0.4}
     bot.desk.snapshot['pairs'][KEY]['positions'] = []
     [told] = watch(bot)
-    assert '<b>TRADE EXIT  ·  H to L Oil  ·  PROFIT</b>' in told
+    assert '<b>TRADE EXIT  ·  ALGO  ·  H to L Oil  ·  PROFIT</b>' in told
     in_order(told, ['Reason', 'Duration</b>  <code>22m 39s', 'Exit Time',
                     'Leg A Entry', 'Leg A Exit</b>  <code>$89.2000',
                     'Leg B Entry', 'Leg B Exit',
@@ -1464,3 +1464,148 @@ def test_the_start_says_which_bot_and_clears_a_webhook(monkeypatch, caplog):
                              'TELEGRAM_ALLOWED_USERS': '1'}, api=api)
     assert 'connected as @Nexus_MT5_bot' in caplog.text
     assert api.calls.index('getMe') < api.calls.index('deleteWebhook')
+
+
+# -- ported from IBKR_StatArb / Stat_Arb_W3 --------------------------------------
+
+def test_a_long_message_goes_as_several_not_none():
+    """Over Telegram's 4,096 characters a message is refused and the
+    command answers nothing. Long text is split between blocks, each
+    piece under the limit and no tag cut, the buttons on the last. The
+    control: a short message is one message."""
+    api = FakeAPI()
+    bot = tg.Bot(api, None, {ME})
+    block = '<b>LADDER</b>\n' + '\n'.join(f'<code>row {i}</code>'
+                                          for i in range(60))
+    text = '\n\n'.join([block] * 8)
+    assert len(text) > 4096
+    bot.send(1, text, [[('Back', 'main', ())]])
+    sent = [p for m, p in api.calls if m == 'sendMessage']
+    assert len(sent) >= 2
+    assert all(len(p['text']) <= 4096 for p in sent)
+    assert all(p['text'].count('<b>') == p['text'].count('</b>')
+               for p in sent)
+    assert sent[-1]['reply_markup'] and not sent[0].get('reply_markup')
+    assert '\n\n'.join(p['text'] for p in sent) == text      # nothing lost
+    api.calls.clear()
+    bot.send(1, 'short', None)                               # CONTROL
+    assert len([1 for m, p in api.calls if m == 'sendMessage']) == 1
+
+
+def test_a_long_menu_is_sent_fresh_rather_than_edited():
+    api = FakeAPI()
+    bot = tg.Bot(api, None, {ME})
+    bot.show(1, 42, 'x\n\n' * 3000, None)
+    assert [m for m, _p in api.calls] == ['sendMessage'] * len(
+        tg.split_message('x\n\n' * 3000))
+    api.calls.clear()
+    bot.show(1, 42, 'short', None)                          # CONTROL
+    assert [m for m, _p in api.calls] == ['editMessageText']
+
+
+def test_status_asks_which_ladder_then_shows_that_one_and_remembers(bot):
+    """One ladder at a time: with several, /status asks which one, shows
+    that ladder alone, and the next /status goes straight to it. 'All
+    ladders' brings every one back."""
+    bot.desk.snapshot['pairs']['GAS|KEY'] = row(name='Gas')
+    say(bot, '/status')
+    assert 'Which ladder?' in bot.api.texts()[-1]
+    assert set(bot.api.buttons()) >= {'Oil', 'Gas', 'All ladders'}
+    press(bot, 'Gas')
+    text = bot.api.texts()[-1]
+    assert '<b>Gas</b>' in text and '<b>Oil</b>' not in text
+    assert 'Other ladder' in bot.api.buttons()
+    say(bot, '/status')                                     # remembered
+    text = bot.api.texts()[-1]
+    assert '<b>Gas</b>' in text and '<b>Oil</b>' not in text
+    press(bot, 'Other ladder')
+    press(bot, 'All ladders')
+    text = bot.api.texts()[-1]
+    assert '<b>Gas</b>' in text and '<b>Oil</b>' in text
+
+
+def test_CONTROL_one_ladder_needs_no_question(bot):
+    say(bot, '/status')
+    text = bot.api.texts()[-1]
+    assert 'Which ladder?' not in text and '<b>Oil</b>' in text
+    assert 'Other ladder' not in bot.api.buttons()
+
+
+def test_settings_of_the_focused_ladder_keep_their_number_for_set(bot):
+    """/settings shows the focused ladder only - under its number in the
+    FULL list, the number /set takes. Numbered 1 when it is second would
+    send a /set to the other ladder. The control: 'All ladders' lists
+    both again."""
+    bot.desk.snapshot['pairs']['ZZZ|KEY'] = row(name='Gas')
+    say(bot, '/status')
+    press(bot, 'Gas')
+    say(bot, '/settings')
+    sent = [t for t in bot.api.texts() if 'SETTINGS' in t]
+    assert sent and '2. Gas' in sent[-1]
+    assert not any('1. Oil' in t for t in sent)
+    say(bot, '/status')
+    press(bot, 'Other ladder')
+    press(bot, 'All ladders')
+    bot.api.calls.clear()
+    say(bot, '/settings')
+    sent = [t for t in bot.api.texts() if 'SETTINGS' in t]
+    assert any('1. Oil' in t for t in sent) and \
+        any('2. Gas' in t for t in sent)
+
+
+def test_the_status_says_each_holdings_size_and_margin(bot):
+    holding(bot)
+    bot.desk.snapshot['pairs'][KEY]['account_a'] = 'AC-1'
+    bot.desk.snapshot['accounts'] = {'AC-1': {'equity': 3500.0,
+                                              'currency': 'USD'}}
+    say(bot, '/status')
+    text = bot.api.texts()[-1]
+    # 0.05 x 1000 x 89.08 + 0.05 x 1000 x 102.276; 191.50 x 0.5 Qty.
+    in_order(text, ['Holding</b>  <code>H to L 0.50',
+                    'Size</b>  <code>$9,567.80 (both legs)',
+                    'Margin</b>  <code>$95.75  (100x)  · 2.7% of equity',
+                    'Entry', 'Now',
+                    'P&amp;L</b>  <code>$-8.45  (-8.83% of margin)'])
+
+
+def test_CONTROL_an_unread_equity_or_margin_is_said_as_a_dash(bot):
+    holding(bot)
+    pair = bot.desk.snapshot['pairs'][KEY]
+    pair['positions'][0]['entry_margin'] = None
+    say(bot, '/status')
+    text = bot.api.texts()[-1]
+    assert 'Margin</b>  <code>—</code>' in text
+    assert '% of equity' not in text and '% of margin' not in text
+
+
+def test_the_status_says_the_algos_next_trade_size(bot):
+    pair = bot.desk.snapshot['pairs'][KEY]
+    pair['algo_size'] = {'qty': 2.0, 'margin': 0, 'per_spread': None}
+    pair['margin_per_spread_buy'] = 190.0
+    pair['margin_per_spread_sell'] = 191.5
+    pair['algo_params'].update(add_on=True, add_size_by='QTY', add_qty=1.0)
+    say(bot, '/status')
+    text = bot.api.texts()[-1]
+    assert 'Trade size</b>  <code>2.00 spread(s) · $383.00 margin' in text
+    assert 'Add size</b>  <code>1.00 spread(s) · $191.50 margin' in text
+
+
+def test_an_algo_trade_entry_says_ALGO_its_size_and_its_share_of_equity(bot):
+    watch(bot)
+    holding(bot)
+    bot.desk.snapshot['pairs'][KEY]['account_a'] = 'AC-1'
+    bot.desk.snapshot['accounts'] = {'AC-1': {'equity': 3500.0}}
+    [told] = watch(bot)
+    assert '<b>TRADE ENTRY  ·  ALGO  ·  H to L Oil</b>' in told
+    in_order(told, ['Size</b>  <code>0.50 spread(s) · $9,567.80 (both legs)',
+                    'Notional', 'Margin Req</b>  <code>$95.75  (100x)  · '
+                    '2.7% of equity'])
+
+
+def test_CONTROL_a_manual_trade_entry_says_MANUAL(bot):
+    watch(bot)
+    holding(bot)
+    bot.desk.snapshot['pairs'][KEY]['positions'][0]['source'] = 'MANUAL'
+    [told] = watch(bot)
+    assert '<b>TRADE ENTRY  ·  MANUAL  ·  H to L Oil</b>' in told
+    assert 'ALGO' not in told.split('\n')[0]

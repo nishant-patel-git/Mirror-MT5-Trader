@@ -11,6 +11,7 @@ beside config.json, embedded in the page; without one, the Nexus mark.
 """
 
 import base64
+import calendar
 import html
 import os
 import re
@@ -91,6 +92,160 @@ def spread(x):
     text = f'{x:.4f}'.rstrip('0')
     whole, _, frac = text.partition('.')
     return whole + '.' + frac.ljust(2, '0')
+
+
+def pace(x, places=2):
+    """A projected return: as `pct`, but past +-10,000% it says so
+    rather than print a number no one can read - a short period's pace
+    compounded to a year can run to dozens of digits."""
+    if x is not None and abs(x) >= 10000:
+        return ('> +' if x > 0 else '< −') + '10,000%'
+    return pct(x, places)
+
+
+def ratio_pair(a, b):
+    def one(x):
+        return DASH if x is None else f'{x:.2f}'
+    return f'{one(a)} · {one(b)}'
+
+
+def sharpe_words(perf):
+    """Under the Sharpe: what it is measured on, how sure it is, and -
+    with too few days to read much into it - that it is indicative."""
+    days = perf.get('days') or 0
+    se = perf.get('sharpe_se')
+    if perf.get('sharpe') is None:
+        return 'daily, annualised - too few days to measure'
+    words = f'daily on equity, annualised · ±{se:.2f} · {days} days'
+    return words + (' · indicative under 90 days' if days < 90 else '')
+
+
+def stats_panel(perf, d, gross, costs, hide, cash):
+    """PERFORMANCE STATISTICS, the way an allocator reads a track
+    record: returns, risk and trades side by side."""
+    if not perf.get('trades'):
+        return ''
+
+    def row(label, value, cls=''):
+        return (f'<tr><td class="l">{label}</td>'
+                f'<td class="{cls}">{value}</td></tr>')
+
+    def num(x, digits=2):
+        return DASH if x is None else f'{x:.{digits}f}'
+    annual = perf.get('annualised')
+    returns = ''.join([
+        row('Gross return, time-weighted, before commission',
+            pct(perf.get('twr_gross'), 2), tone(perf.get('twr_gross'))),
+        row('Return, time-weighted' + (f' ({perf["days"]} days)'
+                                       if perf.get('days') else ''),
+            pct(perf.get('twr'), 2), tone(perf.get('twr'))),
+        row('Monthly, compounded', pace(perf.get('monthly'), 2),
+            tone(perf.get('monthly'))),
+        row('Annualised', (pct(annual, 1) if annual is not None
+                           else pace(perf.get('annual_pace'), 1)
+                           + (f' <small>projected from {perf["days"]} '
+                              'days</small>' if perf.get('days') else '')),
+            tone(annual if annual is not None else perf.get('annual_pace'))),
+        row('Best day', pct(perf.get('best_day'), 2),
+            tone(perf.get('best_day'))),
+        row('Worst day', pct(perf.get('worst_day'), 2),
+            tone(perf.get('worst_day'))),
+        row('Days in profit', DASH if perf.get('positive_days') is None
+            else f'{perf["positive_days"]:.0f}% of '
+                 f'{perf.get("traded_days") or 0} trading days'),
+        row('Days measured', str(perf.get('days') or 0))])
+    risk = ''.join([
+        row('Sharpe, annualised', num(perf.get('sharpe')) + (
+            '' if perf.get('sharpe_se') is None
+            else f' <small>±{perf["sharpe_se"]:.2f}</small>')),
+        row('Sortino, annualised', num(perf.get('sortino'))),
+        row('Volatility, annualised', pct(perf.get('volatility'), 1)),
+        row('Max drawdown, of equity', DASH if perf.get('max_dd_pct') is None
+            else pct(-perf['max_dd_pct'], 2),
+            'down' if perf.get('max_dd_pct') else ''),
+        row('Return ÷ max drawdown', num(perf.get('return_over_dd'))),
+        row('Deepest point inside a trade', DASH if d.get(
+            'open_max_pct_capital') is None
+            else pct(-d['open_max_pct_capital'], 2), 'down')])
+    trades = ''.join([
+        row('Trades · win rate', f'{perf.get("trades")} · '
+            + (DASH if perf.get('win_rate') is None
+               else f'{perf["win_rate"]:.1f}%')),
+        row('Profit factor · payoff', num(perf.get('profit_factor')) + ' · '
+            + num(perf.get('payoff'))),
+        row('On margin, weighted', pct(perf.get('margin_weighted'), 2),
+            tone(perf.get('margin_weighted'))),
+        row('Median trade on margin', pct(perf.get('median_on_margin'), 2),
+            tone(perf.get('median_on_margin'))),
+        '' if hide else row('Mean · median trade',
+                            cash(perf.get('expectancy')) + ' · '
+                            + cash(perf.get('median_trade'))),
+        '' if hide else row('Gross P&amp;L · costs', cash(gross) + ' · '
+                            + cash(costs, sign=False)),
+        row('Costs, of gross', DASH if not gross or gross <= 0
+            or costs is None else f'{costs / gross * 100.0:.1f}%'),
+        row('Median time held', held(perf.get('median_held')))])
+    return ('<section class="panel stats"><h2>Performance statistics '
+            '<small>daily returns on the equity, risk-free 0, calendar '
+            'days annualised by √365</small></h2><div class="cols">'
+            f'<table><thead><tr><th class="l" colspan="2">Returns</th></tr>'
+            f'</thead><tbody>{returns}</tbody></table>'
+            f'<table><thead><tr><th class="l" colspan="2">Risk</th></tr>'
+            f'</thead><tbody>{risk}</tbody></table>'
+            f'<table><thead><tr><th class="l" colspan="2">Trades</th></tr>'
+            f'</thead><tbody>{trades}</tbody></table></div></section>')
+
+
+def window_text(window):
+    """'20 Nov 2026 14:05 – 27 Nov 2026 19:10 (7.2 days) · ' - the time
+    frame a figure covers, or '' when it is not known."""
+    if not window or window[0] is None or window[1] is None:
+        return ''
+    since, until = window
+    stamp = '%d %b %Y %H:%M'
+    days = max(0.0, (until - since) / 86400.0)
+    return (f'<b>{time.strftime(stamp, time.localtime(since))} – '
+            f'{time.strftime(stamp, time.localtime(until))}</b> '
+            f'({days:.1f} days) · ')
+
+
+def volume_html(v, pnl='show'):
+    """VOLUME TRADED over the report's period, from the broker's own
+    deals: the ones that OPENED a position and the ones that CLOSED one,
+    lots and notional (lots x contract size x price). The money masked
+    or left out as the report's P&L is; deals and lots always shown."""
+    if not v or not v.get('fills'):
+        return ''
+    hide = pnl == 'hide'
+
+    def cash(x, unpriced):
+        if hide:
+            return ''
+        shown = MASK if pnl != 'show' else (
+            DASH if x is None else f'${x:,.0f}')
+        return f'<td>{shown}{"*" if unpriced else ""}</td>'
+
+    def row(name, x, bold=False):
+        x = x or {}
+        tag = 'b' if bold else 'span'
+        return (f'<tr><td class="l"><{tag}>{name}</{tag}></td>'
+                f'<td>{x.get("fills") or 0}</td>'
+                f'<td>{(x.get("lots") or 0):,.2f}</td>'
+                + cash(x.get('notional'), x.get('unpriced')) + '</tr>')
+    rows = (row('At open (opening deals)', v.get('open'))
+            + row('At close (closing deals)', v.get('close'))
+            + row('Total', v, True))
+    note = ('<p class="tally">* some deals had no known contract size: '
+            'counted, not priced.</p>' if v.get('unpriced') else '')
+    return ('<section class="panel jr"><h2>Volume traded <small>'
+            + window_text(v.get('window')) + 'every deal, both legs, '
+            'opening and closing: 1 lot bought and sold to close is 2 lots '
+            '· notional = lots × contract size × price</small></h2>'
+            '<table class="journal volume"><thead><tr>'
+            '<th class="l">Deals</th><th>Count</th><th>Lots</th>'
+            + ('' if hide else '<th>Notional</th>') +
+            '</tr></thead><tbody>' + rows + '</tbody></table>' + note +
+            '</section>')
 
 
 def held(seconds):
@@ -271,10 +426,23 @@ def render(body, names=None, days=7.0, pair_key=None, now=None,
                 f'<div class="tn">{note}</div></div>')
 
     capital = s.get('capital')
+    perf = body.get('performance') or {}
     tiles = ''.join([
         '' if hide else
         tile('Net P&amp;L', cash(s.get('net_pnl')), tone(s.get('net_pnl')),
              'after commission'),
+        tile('Return' + (f' ({perf["days"]} days)' if perf.get('days')
+                         else ''), pct(perf.get('twr'), 2),
+             tone(perf.get('twr')),
+             ('time-weighted · ' + (
+                 f'{pct(perf["annualised"], 1)} a year'
+                 if perf.get('annualised') is not None
+                 else f'≈ {pace(perf.get("monthly"), 2)} a month at '
+                      'this pace'))
+             if perf.get('twr') is not None else 'capital not set'),
+        tile('Sharpe · Sortino', ratio_pair(perf.get('sharpe'),
+                                            perf.get('sortino')), '',
+             sharpe_words(perf)),
         tile('Return on capital', pct(s.get('return_on_capital')),
              tone(s.get('return_on_capital')),
              (f'on {money(capital, sign=False)} managed' if pnl == 'show'
@@ -332,6 +500,10 @@ def render(body, names=None, days=7.0, pair_key=None, now=None,
         return text if text == DASH else text.replace(' ', '&nbsp;', 1) \
             .replace(' ', '<br>', 1)
 
+    def cost_share(t):
+        value = t.get('costs_pct_gross')
+        return DASH if value is None else f'{value:.1f}%'
+
     rows = []
     for i, t in enumerate(trips, 1):
         rows.append(
@@ -345,12 +517,16 @@ def render(body, names=None, days=7.0, pair_key=None, now=None,
             f'<td>{spread(t.get("entry_spread"))} →<br>'
             f'{spread(t.get("exit_spread"))}</td>'
             f'<td>{held(t.get("held_sec"))}</td>'
-            f'<td class="l">{_e(t.get("exit_reason") or DASH)}</td>'
+            f'<td class="l">{_e(t.get("exit_reason") or DASH)}'
+            + (f'<div class="jnote">“{_e(t["note"])}”</div>'
+               if t.get('note') else '') + '</td>'
             + ('' if hide else
                f'<td>{cash(t.get("gross_pnl"))}</td>'
                f'<td>{cost(t.get("bid_ask"))}</td>'
                f'<td>{commission(t)}</td>'
-               f'<td>{cost(t.get("swap"))}</td>'
+               f'<td>{cost(t.get("swap"))}</td>')
+            + f'<td>{cost_share(t)}</td>'
+            + ('' if hide else
                f'<td class="{tone(t.get("pnl"))}"><b>{cash(t.get("pnl"))}</b>'
                '</td>') +
             f'<td class="{tone(t.get("pct_margin"))}">'
@@ -370,8 +546,9 @@ def render(body, names=None, days=7.0, pair_key=None, now=None,
                '<th>Who</th><th>Size</th><th>Spread in → out</th>'
                '<th>Held</th><th class="l">Exit</th>' +
                ('' if hide else '<th>Gross</th><th>Bid-ask</th>'
-                                '<th>Commission</th><th>Swap</th>'
-                                '<th>Net P&amp;L</th>') +
+                                '<th>Commission</th><th>Swap</th>') +
+               '<th class="nw">Costs %<br>of gross</th>' +
+               ('' if hide else '<th>Net P&amp;L</th>') +
                '<th>On margin</th><th>On capital</th>' +
                ('' if hide else '<th>Notional value</th><th>Running</th>') +
                '</tr></thead><tbody>' +
@@ -390,6 +567,10 @@ def render(body, names=None, days=7.0, pair_key=None, now=None,
                  f'<b>commission</b> '
                  f'{cash((tally.get("commission") or 0.0) + (tally.get("fee") or 0.0), sign=False)}',
                  f'<b>swap</b> {cash(tally.get("swap"), sign=False)}']
+        if tally.get('costs_pct_gross') is not None:
+            parts.append(f'<b>gross</b> {cash(tally.get("gross"))} = '
+                         f'<b>commission and swap '
+                         f'{tally["costs_pct_gross"]:.1f}% of gross</b>')
         if tally.get('measured'):
             parts.append(f'{tally["measured"]} trade(s) from MT5\u2019s own '
                          f'{tally.get("deals") or 0} deals')
@@ -453,6 +634,12 @@ def render(body, names=None, days=7.0, pair_key=None, now=None,
         f'<a class="{"on" if m == pnl else ""}" href="{_e(link(m))}">'
         f'{m.title()}</a>' for m in PNL_MODES) if link else ''
 
+    charges = sum(t['charges'] for t in priced
+                  if t.get('charges') is not None) if any(
+        t.get('charges') is not None for t in priced) else None
+    stats = stats_panel(perf, d, gross if priced else None, charges, hide,
+                        cash)
+    volume = volume_html(body.get('volume'), pnl)
     meta = [('Period', period_text(days) + (f' · {span}' if span
                                             else '')),
             ('Ladders', name(pair_key) if pair_key else 'Every ladder'),
@@ -489,8 +676,10 @@ for the colours.</span></div>
   <div class="kv">{extremes}
   <div><span>Capital used / trade</span><b>{'' if s.get('capital_used_avg') is None else f"{s['capital_used_avg']:.1f}% avg · {s.get('capital_used_max') or 0:.1f}% max"}</b></div></div></div>
 </section>
+{stats}
 <section class="panel jr"><h2>Trade journal <small>{len(trips)} closed
 trade(s), oldest first</small></h2>{journal}{cost_line}</section>
+{volume}
 {excursion}
 <footer class="notes"><b>Net P&amp;L</b> is the move of the spread at the
 prices both legs filled at, less the commission per lot set in the
@@ -498,7 +687,13 @@ settings, both legs, both ends. <b>Bid-ask</b>: the round turn of both
 legs' bid-ask when the trade was entered, times its size - already in
 the P&amp;L, shown not charged again. <b>Commission</b> and <b>Swap</b>:
 what MT5 booked on the trade's own deals (~ the desk's estimate where
-they are not on record). <b>On margin</b>:
+they are not on record). <b>Costs % of gross</b>: commission and swap
+as a share of what the spread move made (a dash where the move lost).
+<b>Return</b>: time-weighted, each day's net over the equity at its
+start, chained; <b>Sharpe</b> and <b>Sortino</b> from those daily
+returns, calendar days, annualised by √365, risk-free 0 (± its standard
+error). Deposits and withdrawals are not on the desk's record, so they
+are not taken out. <b>On margin</b>:
 net ÷ the margin both legs tied up at entry. <b>On capital</b>: net ÷
 the capital managed. <b>Max drawdown</b>: the worst fall of the running
 net from a peak, closed trades only. Swap (overnight financing) is not
@@ -534,6 +729,58 @@ def _periods(trips, days, now):
     return monthly, [tuple(out[k]) for k in sorted(out)]
 
 
+def _deployed(trips, monthly):
+    """{period label: (margin, peak)} - the CAPITAL DEPLOYED in each
+    period, as sums only (the period as `_periods` reads it, on this
+    PC's clock):
+
+    - `margin`: the margin of the trades that CLOSED in it, each counted
+      once - what its result was earned on;
+    - `peak`: the most margin tied up AT ONCE at any moment in it (a
+      trade open across midnight counts in both days), so margin used
+      twice in a row is not counted twice.
+
+    A trade whose margin was not priced adds nothing to either - and a
+    period with none priced reads as a dash, not as $0 deployed."""
+    fmt, label = ('%Y-%m', '%b %Y') if monthly else ('%Y-%m-%d',
+                                                     '%a %d %b %Y')
+    closed = [t for t in trips if t.get('pnl') is not None
+              and t.get('closed_at') is not None]
+    out = {}
+    for t in closed:
+        at = time.localtime(t['closed_at'])
+        key = time.strftime(fmt, at)
+        row = out.setdefault(key, [time.strftime(label, at), 0.0, 0.0])
+        row[1] += float(t.get('margin') or 0.0)
+    for key, row in out.items():
+        if monthly:
+            y, m = (int(x) for x in key.split('-'))
+            start = time.mktime((y, m, 1, 0, 0, 0, 0, 0, -1))
+            end = time.mktime((y + (m == 12), m % 12 + 1, 1, 0, 0, 0, 0, 0,
+                               -1))
+        else:
+            y, m, d = (int(x) for x in key.split('-'))
+            start = time.mktime((y, m, d, 0, 0, 0, 0, 0, -1))
+            end = time.mktime((y, m, d + 1, 0, 0, 0, 0, 0, -1))
+        moves = []
+        for t in closed:
+            opened = t.get('opened_at') or t['closed_at']
+            margin = float(t.get('margin') or 0.0)
+            if not margin or opened >= end or t['closed_at'] < start:
+                continue
+            moves.append((max(opened, start), 1, margin))
+            moves.append((min(t['closed_at'], end), 0, -margin))
+        # A close and an open at the same moment: the close first - the
+        # margin is freed before it is used again.
+        level = peak = 0.0
+        for _at, _kind, change in sorted(moves):
+            level += change
+            peak = max(peak, level)
+        row[2] = peak
+    return {row[0]: (round(row[1], 2), round(row[2], 2))
+            for row in out.values()}
+
+
 def render_client(body, days=7.0, now=None, logo='', desk_name='Nexus',
                   pnl='show', link=None):
     """The CLIENT's report: what the capital returned over the period,
@@ -563,10 +810,32 @@ def render_client(body, days=7.0, now=None, logo='', desk_name='Nexus',
                 f'<div class="tv {cls}">{value}</div>'
                 f'<div class="tn">{note}</div></div>')
     dd_pct = d.get('max_pct_capital')
+    perf = body.get('performance') or {}
+    # The DAYS the return is over: the period's own, or - the whole
+    # record - from the first trade's day to today.
+    span_days = perf.get('days') or (int(round(days)) if days > 0 else None)
+    from .analysis import scaled_returns
+    ret = s.get('return_on_capital')
+    monthly_ret, annual_ret = scaled_returns(ret, span_days)
+    if annual_ret == float('inf'):
+        annual_ret = 1e12
     tiles = ''.join([
-        tile('Return on capital', pct(s.get('return_on_capital')),
-             tone(s.get('return_on_capital')),
+        tile('Return on capital' + (f' ({span_days} days)' if span_days
+                                    else ''), pct(ret), tone(ret),
              'after trading costs' if capital else 'capital not set'),
+        tile('Monthly return', pace(monthly_ret), tone(monthly_ret),
+             f'compounded from {span_days} days' if span_days
+             and monthly_ret is not None else ''),
+        tile('Annualised return', pace(annual_ret, 1), tone(annual_ret),
+             (f'compounded from {span_days} days'
+              + (' - a projection of the pace, not a forecast'
+                 if span_days < 365 else ''))
+             if span_days and annual_ret is not None else ''),
+        tile('Sharpe ratio', DASH if perf.get('sharpe') is None
+             else f"{perf['sharpe']:.2f}", '',
+             'Sortino ' + (DASH if perf.get('sortino') is None
+                           else f"{perf['sortino']:.2f}") + ' · '
+             + sharpe_words(perf)),
         '' if hide else
         tile('Net P&amp;L', cash(s.get('net_pnl')), tone(s.get('net_pnl')),
              'after trading costs'),
@@ -584,14 +853,27 @@ def render_client(body, days=7.0, now=None, logo='', desk_name='Nexus',
              tone(worst and worst[1]), _e(worst[0]) if worst else ''),
     ])
 
+    # CAPITAL DEPLOYED, each period: the most margin tied up at once,
+    # that as a share of the capital managed, the return on it, and the
+    # return on the margin of the trades closed - sums only.
+    deployed = _deployed(trips, monthly)
+
+    def share(value, base):
+        return None if not base else value / base * 100.0
     rows, running = [], 0.0
     for label, value in periods:
         running += value
+        _margin, peak = deployed.get(label, (0.0, 0.0))
+        used = None if not peak or not capital else peak / capital * 100.0
         rows.append(
             f'<tr><td class="l">{_e(label)}</td>' +
             ('' if hide else
              f'<td class="{tone(value)}">{cash(value)}</td>') +
             f'<td class="{tone(value)}">{pct(on_cap(value))}</td>'
+            + ('' if hide else
+               f'<td>{cash(peak, sign=False) if peak else DASH}</td>') +
+            f'<td>{DASH if used is None else f"{used:.1f}%"}</td>'
+            f'<td class="{tone(value)}">{pct(share(value, peak))}</td>'
             f'<td class="{tone(running)}"><b>{pct(on_cap(running))}</b></td>'
             + ('' if hide else
                f'<td class="{tone(running)}">{cash(running)}</td>') +
@@ -599,10 +881,14 @@ def render_client(body, days=7.0, now=None, logo='', desk_name='Nexus',
     table = ('<table class="returns"><thead><tr>'
              f'<th class="l">{"Month" if monthly else "Day"}</th>' +
              ('' if hide else '<th>Net P&amp;L</th>') +
-             '<th>Return</th><th>Cumulative return</th>' +
+             '<th>Return<br><small>on capital</small></th>' +
+             ('' if hide else '<th>Capital<br><small>deployed</small></th>') +
+             '<th>Capital<br><small>utilised</small></th>'
+             '<th>Return on capital<br><small>deployed</small></th>'
+             '<th>Cumulative return</th>' +
              ('' if hide else '<th>Cumulative P&amp;L</th>') +
              '</tr></thead><tbody>' +
-             (''.join(rows) or '<tr><td colspan="5">No result in this '
+             (''.join(rows) or '<tr><td colspan="8">No result in this '
                                'period.</td></tr>') + '</tbody></table>')
     modes = ''.join(
         f'<a class="{"on" if m == pnl else ""}" href="{_e(link(m))}">'
@@ -640,7 +926,16 @@ def render_client(body, days=7.0, now=None, logo='', desk_name='Nexus',
 <section class="panel"><h2>Returns by {unit}</h2>{table}</section>
 <footer class="notes"><b>Return</b> is the net result after trading
 costs, divided by the capital managed. <b>Cumulative return</b> adds
-each {unit}'s return. <b>Max drawdown</b>: the worst fall of the
+each {unit}'s return. <b>Capital deployed</b>: the most capital the
+positions tied up with the brokers at any one moment in the {unit};
+<b>capital utilised</b> is that as a % of the capital managed;
+<b>return on capital deployed</b> is the net over it. <b>Monthly</b> and
+<b>annualised</b> returns compound the period's return - a projection
+of its pace, not a forecast. <b>Sharpe</b> is the average daily return
+on the equity over its standard deviation, <b>Sortino</b> over its
+downside deviation only - days with no trade included, annualised by
+√365, risk-free 0; ± is its standard error, wide under 90 days.
+<b>Max drawdown</b>: the worst fall of the
 running result from a peak, closed results only. Overnight financing
 is not included. Past results do not promise future ones.</footer>
 </main></body></html>"""
@@ -707,6 +1002,14 @@ td.l, th { white-space: normal; overflow-wrap: normal; word-break: normal; }
 .split td.l, .split th.l { width: 34%; white-space: normal; }
 .journal { font-size: 9.5px; }
 .tally { margin: 6px 0 0; font-size: 10.5px; }
+.jnote { margin-top: 2px; font-style: italic; color: #5b4a12; }
+.journal th.nw { white-space: nowrap; }
+.stats { margin: 0 0 12px; break-inside: avoid; }
+.stats .cols { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+.stats table { font-size: 11px; }
+.stats td.l { color: #33404f; }
+.stats td small { color: var(--mute); }
+.returns small { font-weight: 400; color: var(--mute); }
 .excursion { margin-top: 2px; }
 .returns { font-size: 12px; max-width: 760px; }
 .returns td, .returns th { padding: 5px 10px; }

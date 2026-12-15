@@ -522,6 +522,64 @@ def pnl_shares(pnl, position):
             f'{" (estimated)" if estimated and margin else ""})')
 
 
+def _position_margin(position, level=None):
+    """The margin a holding ties up: frozen at entry times its Qty, or
+    the Algo's own figure for it. None when neither is known."""
+    margin = position.get('entry_margin')
+    if margin:
+        return float(margin) * float(position.get('quantity') or 1.0)
+    margin = (level or {}).get('margin')
+    return float(margin) if margin else None
+
+
+def _equity_share(margin, equity):
+    """'  · 2.7% of equity' - the share of the account a margin is; ''
+    when either is not known (unmeasured, not zero)."""
+    if not margin or not equity:
+        return ''
+    return f'  · {margin / float(equity) * 100:.1f}% of equity'
+
+
+def equity_of(snapshot, row):
+    """The equity of the account leg A trades on, from the status; None
+    when it could not be read."""
+    info = (snapshot.get('accounts') or {}).get(
+        row.get('account_a') or row.get('leg_a_account')) or {}
+    try:
+        return float(info['equity']) if info.get('equity') else None
+    except (TypeError, ValueError):
+        return None
+
+
+def algo_size_words(row, params, add=False):
+    """The size of the Algo's NEXT trade (or its add): the Qty in
+    spreads and the margin it ties up - MT5's own margin for one spread,
+    in the dearer direction, times the Qty. '—' for what is not known."""
+    size = row.get('algo_size') or {}
+    if add and params.get('add_size_by', 'SAME') not in ('SAME', None):
+        by = params.get('add_size_by')
+        qty = params.get('add_qty') if by == 'QTY' else None
+        total = params.get('add_margin') if by == 'MARGIN' else None
+        per = size.get('per_spread')
+        if by == 'MARGIN' and total and per:
+            qty = float(total) / float(per)
+    else:
+        qty = size.get('qty') if size.get('qty') is not None \
+            else params.get('algo_qty')
+        total = None
+    if not qty:
+        return size.get('reason') or 'not sized yet'
+    per = [v for v in (row.get('margin_per_spread_buy'),
+                       row.get('margin_per_spread_sell')) if v]
+    margin = max(per) * float(qty) if per else None
+    words = f'{plain(qty)} spread(s)'
+    if margin:
+        words += f' · {usd(margin, False)} margin'
+    if total:
+        words += f'  (from {usd(total, False, 0)})'
+    return words
+
+
 def margin_text(position):
     margin = position.get('entry_margin')
     if not margin:
@@ -567,9 +625,11 @@ def _pct(now, then):
         return ''
 
 
-def trade_entry_text(position, ladder, levels=None, block=None):
+def trade_entry_text(position, ladder, levels=None, block=None,
+                     equity=None):
     """TRADE ENTRY, row for row as Stat_Arb_W3 sends it - then the exits
-    this desk sets, which W3 has no rows for."""
+    this desk sets, which W3 has no rows for. Sent for the Algo's trades
+    as for the trader's; the title says which (ALGO / MANUAL)."""
     levels = levels or {}
     legs = _legs(position)
     face = notional(position)
@@ -580,8 +640,15 @@ def trade_entry_text(position, ladder, levels=None, block=None):
         rows.append((f'Leg {name} Lots', f'{fill.get("side") or ""} '
                                          f'{plain(fill.get("volume"))} '
                                          f'{fill.get("symbol") or ""}'))
-    rows += [('Notional', price(face, 2) if face else '—'),
-             ('Margin Req', margin_text(position)), None]
+    # THE SIZE and THE MARGIN, as the status says them: the Qty and both
+    # legs' face value, then what it ties up and its share of the account.
+    margin = _position_margin(position, levels)
+    rows += [('Size', f'{plain(position.get("quantity"))} spread(s)'
+                      + (f' · {usd(face, False)} (both legs)' if face
+                         else '')),
+             ('Notional', price(face, 2) if face else '—'),
+             ('Margin Req', margin_text(position)
+              + _equity_share(margin, equity)), None]
     for name, fill in legs:
         rows.append((f'Leg {name} Entry', price(fill.get('price'))))
     rows.append(('Spread', plain(position.get('entry_spread'), 4, True)
@@ -609,8 +676,15 @@ def trade_entry_text(position, ladder, levels=None, block=None):
                 if level_money(position, value) is not None else '')))
     rows.append(('Slippage', plain(position.get('entry_slippage'), 4, True)
                  + ' spread'))
-    return (title(f'TRADE ENTRY  ·  {side_words(position.get("side"))} '
-                  f'{ladder}') + '\n' + table(rows))
+    return (title(f'TRADE ENTRY  ·  {_who(position)}  ·  '
+                  f'{side_words(position.get("side"))} {ladder}')
+            + '\n' + table(rows))
+
+
+def _who(position):
+    """ALGO or MANUAL: who put the trade on, in the message's title."""
+    return 'ALGO' if (position.get('source') or 'MANUAL') == 'ALGO' \
+        else 'MANUAL'
 
 
 def trade_exit_text(record, ladder):
@@ -671,8 +745,9 @@ def trade_exit_text(record, ladder):
         analysis_rows.append(('Z path',
                               f'{plain(record.get("entry_z"), 4, True)} -> '
                               f'{plain(record.get("exit_z"), 4, True)}'))
-    return (title(f'TRADE EXIT  ·  {side_words(position.get("side"))} '
-                  f'{ladder}  ·  {result}') + '\n' + table(rows)
+    return (title(f'TRADE EXIT  ·  {_who(position)}  ·  '
+                  f'{side_words(position.get("side"))} {ladder}  ·  {result}')
+            + '\n' + table(rows)
             + '\n\n' + title('ANALYSIS') + '\n' + table(analysis_rows))
 
 
@@ -808,6 +883,43 @@ class TelegramAPI:
         return body.get('result')
 
 
+#: Telegram's limit: 4,096 characters a message, counted after the HTML
+#: tags are read - so a piece whose RAW text, tags and all, is at most
+#: this long is always taken.
+MESSAGE_LIMIT = 4096
+
+
+def split_message(text, limit=MESSAGE_LIMIT):
+    """`text` as pieces under `limit`, cut between blocks (blank lines),
+    then between lines - never inside one, so no HTML tag is cut."""
+    text = text or ''
+    if len(text) <= limit:
+        return [text]
+    pieces, current = [], ''
+    for block in text.split('\n\n'):
+        parts = [block]
+        if len(block) > limit:                   # one block too long
+            parts, run = [], ''
+            for line in block.split('\n'):
+                if run and len(run) + 1 + len(line) > limit:
+                    parts.append(run)
+                    run = line
+                else:
+                    run = run + '\n' + line if run else line
+            if run:
+                parts.append(run)
+        for part in parts:
+            joined = current + '\n\n' + part if current else part
+            if current and len(joined) > limit:
+                pieces.append(current)
+                current = part
+            else:
+                current = joined
+    if current:
+        pieces.append(current)
+    return pieces
+
+
 class WebDesk:
     """The desk, through the web app's own routes.
 
@@ -912,6 +1024,10 @@ class Bot:
         self._waiting = {}          # chat -> (expires, pair key, field)
         self._ignored = set()
         self.alerts_off = set()     # chats that turned alerts off
+        #: The ladder each chat is FOCUSED on: /status and /settings show
+        #: that one ladder ('*' every one). Chosen from a list; kept until
+        #: switched. Alerts still come for every ladder.
+        self.focus = {}
         self.watch = AlertWatch(clock)
         self.lock = threading.Lock()
 
@@ -966,14 +1082,24 @@ class Bot:
         return len(updates)
 
     def send(self, chat, text, buttons=None):
-        return self.api.call('sendMessage', chat_id=chat, text=text,
-                             parse_mode='HTML',
-                             disable_web_page_preview=True,
-                             reply_markup=self._markup(buttons))
+        # Telegram refuses a message over 4,096 characters - with several
+        # ladders the dashboard was, and /status answered nothing. Long
+        # text goes as several messages, split between blocks (one
+        # ladder each, so no HTML tag is cut), the buttons on the last.
+        pieces = split_message(text)
+        answer = None
+        for i, piece in enumerate(pieces):
+            last = i == len(pieces) - 1
+            answer = self.api.call(
+                'sendMessage', chat_id=chat, text=piece, parse_mode='HTML',
+                disable_web_page_preview=True,
+                reply_markup=self._markup(buttons if last else None))
+        return answer
 
     def show(self, chat, message_id, text, buttons=None):
-        """Replace a menu in place, rather than stacking up messages."""
-        if message_id is None:
+        """Replace a menu in place, rather than stacking up messages. A
+        menu too long for one message is sent fresh, in pieces."""
+        if message_id is None or len(text or '') > MESSAGE_LIMIT:
             return self.send(chat, text, buttons)
         try:
             return self.api.call('editMessageText', chat_id=chat,
@@ -1135,8 +1261,31 @@ class Bot:
         note = snapshot.get('engine_note')
         return state.upper() + (f' - {note}' if note else '')
 
-    def on_dashboard(self, chat, message_id):
+    def on_pick_pair(self, chat, message_id):
+        """Which ladder to look at: one button each, and all of them."""
+        _, pairs = self._snapshot()
+        buttons = [[(row.get('name') or key, 'dashboard', (key,))]
+                   for key, row in sorted(pairs.items())]
+        buttons.append([('All ladders', 'dashboard', ('*',)),
+                        ('Main menu', 'main', ())])
+        self.show(chat, message_id, title('STATUS', self.clock()) +
+                  '\nWhich ladder? The desk shows that one, and remembers '
+                  'it for /status and /settings.', buttons)
+
+    def on_dashboard(self, chat, message_id, key=None):
         snapshot, pairs = self._snapshot()
+        # ONE LADDER AT A TIME: with several, /status asks which one and
+        # remembers it; 'All ladders' shows every one. With one ladder
+        # there is nothing to ask.
+        if key is not None:
+            self.focus[chat] = key
+        key = self.focus.get(chat)
+        if key != '*' and key not in pairs:
+            if len(pairs) > 1:
+                return self.on_pick_pair(chat, message_id)
+            key = '*'
+        if key != '*':
+            pairs = {key: pairs[key]}
         rows = [('Engine', self._engine_plain(snapshot))]
         clock = snapshot.get('broker_clock') or {}
         if clock.get('broker_time'):
@@ -1159,7 +1308,8 @@ class Bot:
         buttons = []
         for key, row in sorted(pairs.items()):
             parts.append(f'<b>{self._pair_name(pairs, key)}</b>\n'
-                         + table(self._ladder_rows(row)))
+                         + table(self._ladder_rows(
+                             row, equity_of(snapshot, row))))
             if row.get('positions'):
                 buttons.append([(f'Close all: {row.get("name") or key}',
                                  'flatten_ask', (key,))])
@@ -1170,11 +1320,14 @@ class Bot:
             parts.append('<b>Total</b>\n'
                          + table([('Open P&L', money(check.get('ours'))),
                                   ('MT5 says', money(check.get('theirs')))]))
-        buttons.append([('Refresh', 'dashboard', ()),
-                        ('Main menu', 'main', ())])
+        many = len((snapshot.get('pairs') or {})) > 1
+        buttons.append([('Refresh', 'dashboard', ())]
+                       + ([('Other ladder', 'pick_pair', ())] if many
+                          else [])
+                       + [('Main menu', 'main', ())])
         self.show(chat, message_id, '\n\n'.join(parts), buttons)
 
-    def _ladder_rows(self, row):
+    def _ladder_rows(self, row, equity=None):
         block = row.get('algo_block') or {}
         params = effective_params(row)
         problem = self._price_problem(row)
@@ -1212,6 +1365,11 @@ class Bot:
                 rows.append(('Warm-up', 'complete' if warmup.get('done') else
                              f'{int((warmup.get("sec") or 0) // 60)} of '
                              f'{round(warmup["need_sec"] / 60)} min'))
+            # THE SIZE the Algo's next trade (and its add) goes on at.
+            rows.append(('Trade size', algo_size_words(row, params)))
+            if params.get('add_on'):
+                rows.append(('Add size', algo_size_words(row, params,
+                                                         add=True)))
         rows.append(None)
         rows.append(('H to L', plain(row.get('short_spread'), 3)
                      + (f'   z {plain(block.get("z_sell"), 2, True)}'
@@ -1270,9 +1428,20 @@ class Bot:
             rows.append(('Holding', f'{side_words(position.get("side"))} '
                          f'{plain(position.get("quantity"))} '
                          f'({(position.get("source") or "MANUAL").lower()})'))
+            # What the holding IS in money: both legs' face value, and
+            # the margin it ties up (with its share of the account).
+            face = notional(position)
+            margin = _position_margin(position, level)
+            rows.append(('Size', (usd(face, False) + ' (both legs)')
+                         if face else '—'))
+            rows.append(('Margin', margin_text(position)
+                         + _equity_share(margin, equity)))
             rows.append(('Entry', plain(position.get('entry_spread'), 3)))
             rows.append(('Now', plain(position.get('closing_spread'), 3)))
-            rows.append(('P&L', money(position.get('net_pnl'))))
+            pnl = position.get('net_pnl')
+            rows.append(('P&L', money(pnl) + (
+                f'  ({pnl / margin * 100:+.2f}% of margin)'
+                if pnl is not None and margin else '')))
             if level:
                 rows.append(('Take profit', plain(level.get('tp'), 3)))
                 rows.append(('Stop loss', plain(level.get('sl'), 3)))
@@ -1628,7 +1797,13 @@ class Bot:
         ladders = self._ladders(pairs)
         if not ladders:
             return self.send(chat, 'No ladders are configured.')
+        focus = self.focus.get(chat)
         for number, (key, row) in enumerate(ladders, 1):
+            # Only the ladder this chat is looking at ('All ladders' on
+            # /status lists every one) - keeping its number in the FULL
+            # list, which is the number /set takes.
+            if focus in pairs and key != focus:
+                continue
             saved = self.desk.config_pair(key)
             lines = [title(f'SETTINGS  ·  {number}. '
                            f'{row.get("name") or key}', self.clock()),
@@ -2345,8 +2520,9 @@ class AlertWatch:
                     continue
                 current[pid] = key
                 if not first and pid not in self.positions:
-                    out.append(trade_entry_text(position, name_of(key),
-                                                levels.get(pid), block))
+                    out.append(trade_entry_text(
+                        position, name_of(key), levels.get(pid), block,
+                        equity_of(snapshot, row)))
         if not first:
             for pid, key in self.positions.items():
                 if pid in current:

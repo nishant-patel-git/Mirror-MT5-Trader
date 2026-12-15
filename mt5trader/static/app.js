@@ -81,6 +81,11 @@
     charts: {}, chartFetch: {}, chartTf: {}, chartHist: {},
     chartHistFetch: {}, chartHistNote: {},
     analysisBt: null, analysisBtDays: 5,
+    // A backtest WINDOW on the broker's clock (MT5's charts are on it),
+    // 'YYYY-MM-DDTHH:MM'; blank = the last N days.
+    analysisBtFrom: '', analysisBtTo: '',
+    // The journal narrowed to the Algo's trades or the trader's ('' all).
+    analysisWho: '',
     // What the Reconciler tab's adopt form has selected. IN STATE, not
     // in the DOM: that pane is re-rendered from innerHTML on every
     // snapshot, so a half-filled form left in the markup would be
@@ -4731,21 +4736,45 @@
     var held = Object.keys(data.held || {}).map(function (reason) {
       return [reason, data.held[reason]];
     }).sort(function (a, b) { return b[1] - a[1]; }).slice(0, 3);
-    var rows = (data.trades || []).slice(-8).reverse().map(function (t) {
-      return '<tr><td>' + when(t.opened_at) + '</td><td>' +
-        sideWords(t.side) + '</td><td>' + signed(t.entry_z) + '</td><td>' +
-        escapeHtml(algoExitWords(t.reason)) + '</td><td class="' +
+    var win = data.window;
+    // A WINDOW lists every trade it entered, oldest first, with its
+    // times on the broker's clock, prices and its worst and best point;
+    // the last N days keep the short list, newest first.
+    var shown = win ? (data.trades || []).slice()
+      : (data.trades || []).slice(-8).reverse();
+    function broker(at) {
+      if (!at) { return DASH; }
+      var d = new Date((at + (win.offset_sec || 0)) * 1000);
+      return d.toISOString().slice(5, 16).replace('T', ' ');
+    }
+    var rows = shown.map(function (t) {
+      return '<tr><td>' + (win ? broker(t.opened_at) : when(t.opened_at)) +
+        '</td>' + (win ? '<td>' + broker(t.closed_at) + '</td>' : '') +
+        '<td>' + sideWords(t.side) + '</td><td>' + signed(t.entry_z) +
+        '</td>' + (win ? '<td>' + fmt(t.entry, 4) + ' \u2192 ' +
+          fmt(t.exit, 4) + '</td>' : '') + '<td>' +
+        escapeHtml(algoExitWords(t.reason)) + '</td>' +
+        (win ? '<td class="down">' + moneyOr(t.mae) + '</td><td class="up">' +
+          moneyOr(t.mfe) + '</td>' : '') + '<td class="' +
         (t.pnl > 0 ? 'up' : (t.pnl < 0 ? 'down' : '')) + '">' +
         moneyOr(t.pnl) + '</td></tr>';
     }).join('');
-    return '<div><b>These settings:</b> ' + line(s) + '</div>' +
+    return (win ? '<div class="bt-window"><b>Window:</b> ' + broker(win.from) +
+        ' \u2192 ' + broker(win.to) + ' ' + escapeHtml(win.clock || '') +
+        ' \u00b7 trades ENTERED inside it; the day before warmed the band ' +
+        'up</div>' : '') +
+      '<div><b>These settings:</b> ' + line(s) + '</div>' +
       '<div class="hint">Without re-entry and the trend filter: ' +
       line(plain) + '</div>' +
       (held.length ? '<div class="hint">Held back most by: ' + held.map(
         function (h) { return escapeHtml(h[0]) + ' (' + h[1] + ')'; })
         .join('; ') + '</div>' : '') +
-      (rows ? '<table class="aw-bt-trades"><tr><th>Entered</th><th>Side' +
-        '</th><th>z</th><th>Exit</th><th>P&amp;L</th></tr>' + rows +
+      (rows ? '<table class="aw-bt-trades"><tr><th>Entered</th>' +
+        (win ? '<th>Exited</th>' : '') + '<th>Side' +
+        '</th><th>z</th>' + (win ? '<th>Spread in \u2192 out</th>' : '') +
+        '<th>Exit</th>' + (win ? '<th title="the worst the spread went ' +
+          'against it, on the candle closes">MAE</th><th title="the best ' +
+          'it went for it">MFE</th>' : '') + '<th>P&amp;L</th></tr>' + rows +
         '</table>' : '') +
       '<div class="hint" title="' + escapeHtml((data.caveats || []).join('; ')) +
       '">' + (s.candles || 0) + ' candles of MT5 history, ' + when(s.from) +
@@ -6400,6 +6429,16 @@
         if (e.target.classList.contains('an-capital')) {
           saveCapital(e.target.value);
         }
+        if (e.target.classList.contains('an-who')) {
+          state.analysisWho = e.target.value;
+          render();
+        }
+        if (e.target.classList.contains('an-bt-from')) {
+          state.analysisBtFrom = e.target.value || '';
+        }
+        if (e.target.classList.contains('an-bt-to')) {
+          state.analysisBtTo = e.target.value || '';
+        }
         if (e.target.classList.contains('an-zone-days')) {
           state.zoneDays = Number(e.target.value);
           state.zoneDate = '';          // a range and a day are exclusive
@@ -6607,8 +6646,24 @@
             pct_notional: have && notional ? pnl / notional * 100 : null};
   }
 
+  function inPosition(position) {
+    /* How long a position has been open: "7m 50s", "2h 14m", "1d 3h".
+     * On the engine's clock where the snapshot carries it. */
+    var opened = Number(position.opened_at);
+    if (!opened) { return DASH; }
+    var now = (state.snapshot && state.snapshot.at) || Date.now() / 1000;
+    var sec = Math.max(0, Math.floor(now - opened));
+    var d = Math.floor(sec / 86400), h = Math.floor(sec % 86400 / 3600),
+      m = Math.floor(sec % 3600 / 60), s = sec % 60;
+    if (d) { return d + 'd ' + h + 'h'; }
+    if (h) { return h + 'h ' + m + 'm'; }
+    return m + 'm ' + s + 's';
+  }
+
   function positionsTable() {
     var html = '<table><thead><tr><th>Pair</th><th>Side</th><th>Net</th>' +
+      '<th title="how long the position has been open, from its entry">' +
+      'In position</th>' +
       '<th>Avg entry</th><th>Mark</th><th>Open P&amp;L</th>' +
       '<th title="open P&amp;L (net of costs) \u00f7 the margin BOTH legs ' +
       'tied up at entry, priced by each broker\u2019s own terminal - the ' +
@@ -6624,6 +6679,9 @@
       html += '<td>' + (row.name || key) + '</td>';
       html += '<td>' + position.side + '</td>';
       html += '<td>' + qty(position.quantity) + '</td>';
+      html += '<td class="in-position" title="opened ' +
+        (position.opened_at ? new Date(position.opened_at * 1000)
+          .toLocaleString() : DASH) + '">' + inPosition(position) + '</td>';
       html += '<td>' + fmt(position.entry_spread, 4) + '</td>';
       html += '<td>' + fmt(position.closing_spread, 4) + '</td>';
       html += '<td class="' + (position.net_pnl > 0 ? 'up' : 'down') + '">' +
@@ -6655,11 +6713,11 @@
         legText(position.leg_b) + '</td>';
       html += '<td><button class="btn close-position">Flatten</button></td>';
       html += '</tr>';
-      html += '<tr class="detail"><td colspan="14">' +
+      html += '<tr class="detail"><td colspan="15">' +
         legDetail(position.leg_a, 'A') + ' &nbsp; ' +
         legDetail(position.leg_b, 'B') + '</td></tr>';
     });
-    if (!any) { html += '<tr><td colspan="14">nothing open</td></tr>'; }
+    if (!any) { html += '<tr><td colspan="15">nothing open</td></tr>'; }
     html += '</tbody></table>';
     html += accountReconciliation();
     return html;
@@ -7722,7 +7780,10 @@
       return render();
     }
     var days = state.analysisBtDays;
-    state.analysisBt = {html: 'running on the last ' + days +
+    var from = state.analysisBtFrom || '', to = state.analysisBtTo || '';
+    state.analysisBt = {html: from ? 'running from ' + escapeHtml(from) +
+                              ' (broker time)\u2026'
+                              : 'running on the last ' + days +
                               ' days\u2026', cls: 'hint', running: true};
     render();
     function done(html, cls) {
@@ -7732,7 +7793,9 @@
     fetch('/api/command', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({kind: 'algo_backtest',
-                            payload: {pair: key, days: days}})
+                            payload: from ? {pair: key, days: days,
+                                             start: from, end: to || null}
+                                          : {pair: key, days: days}})
     }).then(function (r) { return r.json(); }).then(function (sent) {
       if (!sent.ok) { return done(escapeHtml(sent.error || 'refused'), 'down'); }
       var tries = 0;
@@ -8315,12 +8378,21 @@
           'contract size, counted but not priced' : '');
       // None of it priced is unmeasured, not zero.
       var shown = c.unpriced >= c.fills ? DASH : compactNumber(c.notional);
+      // AT OPEN and AT CLOSE: the deals that opened a position apart
+      // from those that closed one.
+      function end(word, e) {
+        if (!e || !e.fills) { return word + ' ' + DASH; }
+        return word + ' ' + (e.unpriced >= e.fills ? DASH
+          : compactNumber(e.notional)) + ' (' + fmt(e.lots, 2) + ' lots)';
+      }
       return '<td title="' + escapeHtml(title) + '"><b>' + shown + '</b>' +
         (c.unpriced ? '<sup class="down" title="' + c.unpriced +
           ' not priced">*</sup>' : '') +
         '<div class="hint">' + c.fills + ' deal' +
         (c.fills === 1 ? '' : 's') + ' \u00b7 ' + fmt(c.lots, 2) +
-        ' lots</div></td>';
+        ' lots</div>' + (c.open || c.close ? '<div class="hint an-oc">' +
+          end('open', c.open) + ' \u00b7 ' + end('close', c.close) +
+          '</div>' : '') + '</td>';
     }
     html += '<table class="an-table an-notional"><thead><tr>' +
       '<th class="l">Ladder</th>' + periods.map(function (p) {
@@ -8476,7 +8548,255 @@
         'own ' + f.deals + ' deals' : '') +
       (f.estimated ? ' · <span class="hint">' + f.estimated +
         ' trade(s) estimated (~): their deals are not in the journal' +
-        '</span>' : '') + '</p>';
+        '</span>' : '') +
+      (f.costs_pct_gross === null || f.costs_pct_gross === undefined ? ''
+        : ' · <b>gross</b> ' + cash(f.gross) + ' = <b>commission and ' +
+          'swap ' + fmt(f.costs_pct_gross, 1) + '% of gross</b>') + '</p>';
+  }
+
+  // COSTS AS A SHARE OF THE GROSS, one trade: a dash where the move lost.
+  function anCostShareCell(t) {
+    return '<td title="commission + swap + fee ÷ the gross P&amp;L: ' +
+      'what the costs took out of what the spread move made">' +
+      (t.costs_pct_gross === null || t.costs_pct_gross === undefined
+        ? DASH : fmt(t.costs_pct_gross, 1) + '%') + '</td>';
+  }
+
+  // WHO put a trade on: the Algo or the trader, as a tag.
+  function whoTag(t) {
+    var algo = (t.source || 'MANUAL') === 'ALGO';
+    return '<span class="who-tag ' + (algo ? 'who-algo' : 'who-manual') +
+      '" title="' + (algo ? 'the Algo, in LIVE' : 'you, by hand') +
+      (t.position_id ? ' · ' + escapeHtml(t.position_id) : '') + '">' +
+      (algo ? 'ALGO' : 'MANUAL') + '</span>';
+  }
+
+  // THE TRADER'S NOTE on a trade: a button that opens its own box.
+  function noteOf(t) {
+    /* A note typed and not yet read back wins over the one on record. */
+    var typed = (state.notes || {})[t.position_id];
+    return typed !== undefined ? typed : (t.note || '');
+  }
+
+  function noteCell(t) {
+    var note = noteOf(t), pid = escapeHtml(t.position_id || '');
+    if (!t.position_id) { return DASH; }
+    if (!note) {
+      return '<button type="button" class="an-note-btn" data-pid="' + pid +
+        '">+ Add a note</button>';
+    }
+    var peek = note.length > 40 ? note.slice(0, 40) + '\u2026' : note;
+    return '<button type="button" class="an-note-btn has" data-pid="' + pid +
+      '" title="' + escapeHtml(note) + '">\u270e ' + escapeHtml(peek) +
+      '</button>';
+  }
+
+  function saveNote(pid, value, done) {
+    /* Saved with the desk's record. `done(ok, error)` once answered. */
+    if (!pid) { return; }
+    state.notes = state.notes || {};
+    state.notes[pid] = value;
+    fetch('/api/trade-note', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({position_id: pid, note: value})
+    }).then(function (r) { return r.json(); }).then(function (answer) {
+      var ok = !!(answer && answer.ok);
+      (((state.analysis || {}).journal) || []).forEach(function (t) {
+        if (ok && String(t.position_id) === String(pid)) {
+          t.note = answer.note;
+          t.note_at = answer.note_at;
+        }
+      });
+      if (ok) { delete state.notes[pid]; }
+      if (done) { done(ok, (answer || {}).error); }
+    }).catch(function () { if (done) { done(false, null); } });
+  }
+
+  function showNote(pid) {
+    /* THE NOTE'S BOX. A trade WITH a note opens on the note - when it
+     * was saved - with Edit, Delete and Close; one without opens on an
+     * empty box to write in. Ctrl+Enter saves; Esc or a click outside
+     * closes unsaved. Delete is asked inside the box. */
+    var a = state.analysis || {};
+    var t = (a.journal || []).filter(function (r) {
+      return String(r.position_id) === String(pid);
+    })[0];
+    if (!t) { return; }
+    var old = document.getElementById('note-box');
+    if (old) { old.remove(); }
+    var note = noteOf(t);
+    var shade = document.createElement('div');
+    shade.id = 'note-box';
+    shade.className = 'nb-shade';
+    var head = '<div class="nb-head"><b>Note \u00b7 ' + (t.trade_no
+        ? 'Trade #' + t.trade_no : 'this trade') + '</b> <span>' +
+      escapeHtml(((a.names || {})[t.pair_key]) || t.pair_key || '') +
+      ' \u00b7 ' + anSide(t.side) + ' \u00b7 closed ' +
+      anClock(t.closed_at) + ' \u00b7 net ' + money(t.pnl) + '</span>' +
+      '<button type="button" class="nb-x" title="Close">\u00d7</button>' +
+      '</div>';
+    function viewing() {
+      shade.innerHTML = '<div class="nb-box">' + head +
+        '<div class="nb-view">' + escapeHtml(note) + '</div>' +
+        '<div class="nb-foot"><span class="nb-count">' + (t.note_at
+          ? 'saved ' + anClock(t.note_at) : '') + '</span>' +
+        '<button type="button" class="btn nb-del">Delete</button>' +
+        '<button type="button" class="btn nb-cancel">Close</button>' +
+        '<button type="button" class="btn nb-edit">Edit</button></div></div>';
+    }
+    function editing() {
+      shade.innerHTML = '<div class="nb-box">' + head +
+        '<textarea class="nb-text" maxlength="2000" rows="7" placeholder="' +
+        'Why it won or lost: the setup, the entry, what you would do ' +
+        'differently\u2026">' + escapeHtml(note) + '</textarea>' +
+        '<div class="nb-foot"><span class="nb-count"></span>' +
+        '<button type="button" class="btn nb-cancel">Cancel</button>' +
+        '<button type="button" class="btn nb-save">Save note</button>' +
+        '</div></div>';
+      var text = shade.querySelector('.nb-text');
+      var count = shade.querySelector('.nb-count');
+      text.addEventListener('input', function () {
+        count.textContent = text.value.length + ' / 2000';
+      });
+      count.textContent = text.value.length + ' / 2000';
+      text.focus();
+    }
+    function close() {
+      shade.remove();
+      document.removeEventListener('keydown', onKey, true);
+    }
+    function save(value, button) {
+      if (button) { button.disabled = true; }
+      saveNote(pid, value, function (ok, error) {
+        if (ok) { close(); render(); return; }
+        if (button) { button.disabled = false; }
+        var count = shade.querySelector('.nb-count');
+        if (count) {
+          count.textContent = 'not saved: ' + (error ||
+                                               'the desk did not answer');
+        }
+      });
+    }
+    function onKey(e) {
+      if (e.key === 'Escape') { close(); }
+      var text = shade.querySelector('.nb-text');
+      if (text && e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+        e.preventDefault();
+        save(text.value, shade.querySelector('.nb-save'));
+      }
+    }
+    shade.addEventListener('click', function (e) {
+      var c = e.target.classList;
+      if (e.target === shade || c.contains('nb-x') ||
+          c.contains('nb-cancel')) { close(); }
+      if (c.contains('nb-edit')) { editing(); }
+      if (c.contains('nb-save')) {
+        save(shade.querySelector('.nb-text').value, e.target);
+      }
+      if (c.contains('nb-del')) {
+        shade.querySelector('.nb-foot').innerHTML =
+          '<span class="nb-count nb-ask">Delete this note?</span>' +
+          '<button type="button" class="btn nb-keep">Keep it</button>' +
+          '<button type="button" class="btn nb-del-yes">Delete note</button>';
+      }
+      if (c.contains('nb-keep')) { viewing(); }
+      if (c.contains('nb-del-yes')) { save('', e.target); }
+    });
+    document.addEventListener('keydown', onKey, true);
+    document.body.appendChild(shade);
+    if (note) { viewing(); } else { editing(); }
+  }
+
+  document.addEventListener('click', function (e) {
+    var button = e.target.closest && e.target.closest('.an-note-btn');
+    if (!button) { return; }
+    e.preventDefault();
+    showNote(button.dataset.pid);
+  });
+
+  // THE STATISTICS AN ALLOCATOR READS: time-weighted return, its pace
+  // a month and a year, Sharpe and Sortino.
+  function pace(value, digits) {
+    if (value === null || value === undefined) { return DASH; }
+    if (Math.abs(value) >= 10000) {
+      return value > 0 ? '&gt; +10,000%' : '&lt; \u221210,000%';
+    }
+    return pctSigned(value, digits);
+  }
+
+  function performanceHtml(r, pnlCash) {
+    r = r || {};
+    function two(x) {
+      return x === null || x === undefined ? DASH : fmt(x, 2);
+    }
+    var days = r.days;
+    var annual = r.annualised !== null && r.annualised !== undefined;
+    return '<h4>Performance <small>\u2014 daily returns on the ' +
+      'equity, time-weighted; calendar days, annualised by \u221a365, ' +
+      'risk-free 0</small></h4><div class="an-tiles an-perf">' +
+      anTile('Return' + (days ? ' (' + days + ' days)' : ''),
+             r.twr === null || r.twr === undefined ? DASH
+               : pctSigned(r.twr, 2), anSign(r.twr),
+             r.start_equity ? 'time-weighted: each day\u2019s net over the ' +
+               'equity at its start (' + pnlCash(r.start_equity) +
+               ' when the period began), chained'
+               : 'set the capital you manage above') +
+      anTile('Monthly, compounded', pace(r.monthly, 2), anSign(r.monthly),
+             days ? 'the period\u2019s return compounded to a month ' +
+               '(30.44 days) from ' + days + ' days \u2014 a projection ' +
+               'of the pace, not a forecast' : '') +
+      anTile('Annualised', annual ? pctSigned(r.annualised, 1)
+               : pace(r.annual_pace, 1),
+             anSign(annual ? r.annualised : r.annual_pace),
+             annual ? 'over a year of days, compounded'
+               : (days ? 'projected from ' + days + ' days (under a ' +
+                 'year: a pace, not a result)' : '')) +
+      anTile('Sharpe', two(r.sharpe) + (r.sharpe_se === null ||
+               r.sharpe_se === undefined ? '' : ' <small>\u00b1' +
+               fmt(r.sharpe_se, 2) + '</small>'), '',
+             'average daily return over its standard deviation, ' +
+             'annualised; \u00b1 its standard error' +
+             (days && days < 90 ? ' \u2014 indicative under 90 days' : '')) +
+      anTile('Sortino', two(r.sortino), '',
+             'average daily return over its DOWNSIDE deviation only, ' +
+             'annualised') +
+      anTile('Volatility', r.volatility === null || r.volatility === undefined
+               ? DASH : fmt(r.volatility, 1) + '%', '',
+             'standard deviation of the daily returns, annualised') +
+      anTile('Max drawdown', r.max_dd_pct === null ||
+               r.max_dd_pct === undefined ? DASH
+               : pctSigned(-r.max_dd_pct, 2), r.max_dd_pct ? 'down' : '',
+             'the deepest fall of the equity from a peak, trade by trade, ' +
+             'as a % of that peak') +
+      anTile('Profit factor', two(r.profit_factor), '',
+             'won \u00f7 lost, in money \u00b7 payoff ' + two(r.payoff) +
+             ' \u00b7 median trade ' + pnlCash(r.median_trade)) +
+      '</div>';
+  }
+
+  // ALGO AGAINST MANUAL: two books, side by side.
+  function whoBarHtml(who, pnlHidden, pnlCash) {
+    var sel = state.analysisWho || '';
+    who = who || {};
+    return '<div class="an-who-bar">Show <select class="an-who">' +
+      [['', 'every trade'], ['ALGO', 'Algo trades only'],
+       ['MANUAL', 'manual trades only']].map(function (o) {
+        return '<option value="' + o[0] + '"' + (sel === o[0]
+          ? ' selected' : '') + '>' + o[1] + '</option>';
+      }).join('') + '</select>' +
+      ['ALGO', 'MANUAL'].map(function (source) {
+        var w = who[source] || {};
+        var n = w.count || 0;
+        return ' \u00b7 ' + whoTag({source: source}) + ' ' + n +
+          ' trade' + (n === 1 ? '' : 's') + ', ' + (w.won || 0) + ' won' +
+          (w.win_rate === null || w.win_rate === undefined ? ''
+            : ' (' + fmt(w.win_rate, 1) + '%)') +
+          (pnlHidden ? '' : ', net <span class="' + anSign(w.net) + '">' +
+            pnlCash(w.net) + '</span>') +
+          ', <span title="net \u00f7 the margin its trades used">' +
+          (w.on_margin === null || w.on_margin === undefined ? DASH
+            : pctSigned(w.on_margin, 2)) + ' on margin</span>';
+      }).join('') + '</div>';
   }
 
   function analysisPane() {
@@ -8572,8 +8892,12 @@
     // fine for one trade and not at all for forty: a journal is a
     // table, and a number worth printing is worth lining up down the
     // page where it can be compared with the one above it.
-    var trips = a.journal || [];
-    var total = trips.length ? trips[0].cum_pnl : null;
+    var allTrips = a.journal || [];
+    var total = allTrips.length ? allTrips[0].cum_pnl : null;
+    var whoSel = state.analysisWho || '';
+    var trips = whoSel ? allTrips.filter(function (t) {
+      return (t.source || 'MANUAL') === whoSel;
+    }) : allTrips;
     var pnlMode = state.analysisPnl || 'show';
     var pnlHidden = pnlMode === 'hide';
     // The money a trade made, as the Net P&L setting above shows it.
@@ -8582,8 +8906,8 @@
     }
     html += '<h4>Trade journal <small>— ' + trips.length + ' closed' +
       (pnlHidden ? '' : ', running total ' + pnlCash(total)) +
-      '</small></h4>' +
-      '<table class="an-table"><thead><tr><th title="Every closed trade on ' +
+      '</small></h4>' + whoBarHtml(a.who, pnlHidden, pnlCash) +
+      '<table class="an-table an-journal"><thead><tr><th title="Every closed trade on ' +
       'the desk\u2019s record, numbered in the order it closed \u2014 a ' +
       'trade keeps its number whatever this tab is showing">Trade no</th>' +
       '<th>Closed</th><th class="l">Pair</th>' +
@@ -8612,8 +8936,11 @@
         'trade\u2019s deals; positive a cost, negative a credit. Not in ' +
         'the Net P&amp;L">Swap</th>' +
         '<th title="Bid-ask + commission + swap: everything the round ' +
-        'trip cost">Round trip</th>' +
-        '<th>Net P&amp;L</th>') +
+        'trip cost">Round trip</th>') +
+      '<th title="Commission + swap + fee as a share of the gross P&amp;L: ' +
+      'what the costs took out of what the spread move made. A dash where ' +
+      'the move itself lost">Costs % of gross</th>' +
+      (pnlHidden ? '' : '<th>Net P&amp;L</th>') +
       '<th title="net P&amp;L \u00f7 the margin BOTH legs tied up at entry - ' +
       'the base the TP % and SL % are set on. NET: after every fee">' +
       'Net % on margin</th>' +
@@ -8625,9 +8952,12 @@
       'size \u00d7 price, leg A plus leg B">Notional value</th>' +
       '<th title="net P&amp;L \u00f7 the capital managed">Net % on capital</th>' +
       (pnlHidden ? '' : '<th>Running</th>') +
+      '<th class="l" title="Your note on the trade: why it won or lost. ' +
+      'Kept with the desk\u2019s record and on the trader report, never ' +
+      'the client\u2019s">Note</th>' +
       '</tr></thead><tbody>';
     if (!trips.length) {
-      html += '<tr><td colspan="27" class="hint">no closed trade in this ' +
+      html += '<tr><td colspan="29" class="hint">no closed trade in this ' +
         'window</td></tr>';
     }
     trips.forEach(function (t) {
@@ -8635,8 +8965,7 @@
       html += '<tr><td class="an-no">' + (t.trade_no ? '#' + t.trade_no
         : DASH) + '</td><td>' + anClock(t.closed_at) + '</td><td class="l">' +
         name(t.pair_key) + '</td><td class="l">' + anSide(t.side) +
-        '</td><td class="l">' +
-        (t.source === 'ALGO' ? '<b>Algo</b>' : 'Manual') + '</td><td>' +
+        '</td><td class="l">' + whoTag(t) + '</td><td>' +
         qty(t.quantity) + '</td><td>' + fmt(t.entry_z, 2) + ' → ' +
         fmt(t.exit_z, 2) + '</td><td>' + fmt(t.entry_spread, 4) + ' → ' +
         fmt(t.exit_spread, 4) + '</td>' +
@@ -8650,8 +8979,8 @@
         '</td><td>' + (t.leg_b.side || '') + ' ' + fmt(t.leg_b.entry, 3) +
         '</td><td>' + anHeld(t.held_sec) + '</td><td class="l">' +
         escapeHtml(t.exit_reason || DASH) + '</td>' +
-        (pnlHidden ? '' : anCostCells(t, pnlCash) +
-          '<td class="' + anSign(t.pnl) + '">' +
+        (pnlHidden ? '' : anCostCells(t, pnlCash)) + anCostShareCell(t) +
+        (pnlHidden ? '' : '<td class="' + anSign(t.pnl) + '">' +
           pnlCash(t.pnl) + '</td>') + pctCell(t.pct_margin, 2, t.margin_estimated) +
         pctCell(t.pct_notional, 3, false) +
         '<td' + (t.margin ? ' title="' + escapeHtml(money(t.margin)) +
@@ -8662,7 +8991,8 @@
           : '\u2022\u2022\u2022\u2022\u2022') : DASH) + '</td>' +
         pctCell(t.pct_capital, 2, false) +
         (pnlHidden ? '' : '<td class="' + anSign(t.cum_pnl) + '">' +
-          pnlCash(t.cum_pnl) + '</td>') + '</tr>';
+          pnlCash(t.cum_pnl) + '</td>') +
+        '<td class="l an-note-cell">' + noteCell(t) + '</td></tr>';
     });
     html += '</tbody></table>';
     if (!pnlHidden) { html += costTallyHtml(a.cost_tally, pnlCash); }
@@ -8696,6 +9026,9 @@
                fmt(s.capital_used_max, 1) + '% at most'
                : 'set the capital you manage above') +
       '</div>';
+
+    // 1a. PERFORMANCE: time-weighted return, its pace, Sharpe, Sortino.
+    html += performanceHtml(a.performance, pnlCash);
 
     // 1b. NOTIONAL TRADED: lots x contract size x price, on the broker's
     // own deals - today, and over the last 7 and 30 days.
@@ -8872,7 +9205,12 @@
         return '<option value="' + n + '"' +
           (state.analysisBtDays === n ? ' selected' : '') + '>' + n +
           ' days</option>';
-      }).join('') + '</select> <button class="btn an-bt-run"' +
+      }).join('') + '</select> \u00b7 or a window on the broker\u2019s ' +
+      'clock, as its chart shows it: <input type="datetime-local" ' +
+      'class="an-bt-from" value="' + escapeHtml(state.analysisBtFrom || '') +
+      '"> to <input type="datetime-local" class="an-bt-to" value="' +
+      escapeHtml(state.analysisBtTo || '') + '" title="blank: now"> ' +
+      '<button class="btn an-bt-run"' +
       (bt && bt.running ? ' disabled' : '') + '>Run backtest</button></div>' +
       '<div class="an-bt-out ' + (bt ? bt.cls || '' : 'hint') + '">' +
       (bt ? bt.html : 'The ladder\u2019s Algo must be on (Signals is fine).') +
