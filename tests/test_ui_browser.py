@@ -324,9 +324,30 @@ def chromium_path():
     None lets Playwright find its own.
     """
     root = Path(os.environ.get('PLAYWRIGHT_BROWSERS_PATH', '/opt/pw-browsers'))
-    for candidate in sorted(root.glob('chromium-*/chrome-linux/chrome')):
-        return str(candidate)
+    # Both layouts: newer builds unpack to `chrome-linux64`. Looking for
+    # the old name alone found nothing on such a box, Playwright went
+    # for a build it did not have, and every browser test SKIPPED - 220
+    # of them, reported as a green run.
+    for layout in ('chrome-linux', 'chrome-linux64'):
+        for candidate in sorted(root.glob(f'chromium-*/{layout}/chrome')):
+            return str(candidate)
     return None
+
+
+def test_the_browser_is_found_in_either_layout(tmp_path, monkeypatch):
+    """A Chromium unpacked to `chrome-linux64` is found as well as one in
+    `chrome-linux`. The control: a folder with neither finds nothing, so
+    Playwright is left to look for its own."""
+    monkeypatch.setenv('PLAYWRIGHT_BROWSERS_PATH', str(tmp_path))
+    assert chromium_path() is None
+    new = tmp_path / 'chromium-1243' / 'chrome-linux64' / 'chrome'
+    new.parent.mkdir(parents=True)
+    new.write_text('')
+    assert chromium_path() == str(new)
+    old = tmp_path / 'chromium-1100' / 'chrome-linux' / 'chrome'
+    old.parent.mkdir(parents=True)
+    old.write_text('')
+    assert chromium_path() == str(old)          # the old layout, as before
 
 
 #: The market-session pop-ups ("London opens in 7m - expect volatility")
