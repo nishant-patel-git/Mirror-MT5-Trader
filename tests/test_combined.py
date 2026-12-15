@@ -165,6 +165,25 @@ def test_CONTROL_LIVE_is_never_combined(engine, pair):
     two_shorts(engine, pair)
     rows = fed(engine, pair, 'LIVE')
     assert len(rows) == 2 and not any(r.get('combined') for r in rows)
+    # ...and the trader's fills are never averaged either: only the
+    # Algo's trade and its add share levels.
+    assert not any(r.get('averaged') for r in rows)
+
+
+def test_LIVE_averages_the_Algos_trade_and_its_add_without_folding(engine,
+                                                                   pair):
+    """The Algo's own two fills (its trade and its add): still two rows,
+    each closed by its own tickets - with ONE break-even, target and
+    stop between them."""
+    from mt5trader.models import ALGO_SOURCE
+    two_shorts(engine, pair)
+    for position in engine.book.positions(pair.key):
+        position.source = ALGO_SOURCE
+    rows = fed(engine, pair, 'LIVE')
+    assert len(rows) == 2 and not any(r.get('combined') for r in rows)
+    assert rows[0]['averaged']['fills'] == 2
+    assert rows[0]['break_even'] == rows[1]['break_even']
+    assert rows[0]['tp'] == rows[1]['tp']
 
 
 def test_the_exit_alert_names_the_whole_position():

@@ -1417,6 +1417,7 @@ def create_app(status_path='status.json', command_path='commands.jsonl',
         payload = request.get_json(silent=True) or {}
         raw = cfg.load_raw(config_path)
         raw.setdefault('pairs', {})
+        new_ladder = key not in raw['pairs']
         pair = raw['pairs'].setdefault(key, {})
         open_position = _open_position(status(), key)
         renaming = payload.get('name') and payload['name'] != pair.get('name')
@@ -1493,6 +1494,15 @@ def create_app(status_path='status.json', command_path='commands.jsonl',
                       'break_start', 'break_end'):
             if field in payload:
                 pair[field] = payload[field]
+        if new_ladder:
+            # A NEW ladder takes the current defaults of the settings
+            # whose default changed (Back to mean: ON), written in, so it
+            # is not read as a ladder from before the change
+            # (`config.LADDER_PINNED_DEFAULTS`). What was sent wins.
+            params = dict(pair.get('algo_params') or {})
+            for name, value in cfg.NEW_LADDER_ALGO_PARAMS.items():
+                params.setdefault(name, value)
+            pair['algo_params'] = params
         # A date that will not parse is REPORTED and the old value kept:
         # silently dropping it leaves the operator looking at a blank
         # field with no way to tell whether it was rejected or ignored.

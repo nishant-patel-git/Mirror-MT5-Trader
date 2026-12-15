@@ -2373,9 +2373,23 @@
     ['.ls-az-atr-target-sell', 'atr_target_mult_sell', 'number'],
     ['.ls-az-atr-target-buy', 'atr_target_mult_buy', 'number'],
     ['.ls-az-atr-target', 'atr_target_mult', 'number'],
+    ['.ls-az-vol-stop', 'vol_stop_mult', 'number'],
+    ['.ls-az-vol-target', 'vol_target_mult', 'number'],
+    ['.ls-az-vol-stop-sell', 'vol_stop_mult_sell', 'number'],
+    ['.ls-az-vol-stop-buy', 'vol_stop_mult_buy', 'number'],
+    ['.ls-az-vol-target-sell', 'vol_target_mult_sell', 'number'],
+    ['.ls-az-vol-target-buy', 'vol_target_mult_buy', 'number'],
+    ['.ls-az-stop-shut', 'stop_shut_hold', 'check'],
+    ['.ls-az-stop-confirm', 'stop_confirm_quotes', 'number'],
     ['.ls-az-progress', 'progress_bar', 'check'],
     ['.ls-az-qty', 'algo_qty', 'number'],
     ['.ls-az-margin', 'algo_margin', 'number'],
+    ['.ls-az-add-on', 'add_on', 'check'],
+    ['.ls-az-add-sigma', 'add_sigma', 'number'],
+    ['.ls-az-max-adds', 'max_adds', 'number'],
+    ['.ls-az-add-size-by', 'add_size_by', 'text'],
+    ['.ls-az-add-qty', 'add_qty', 'number'],
+    ['.ls-az-add-margin', 'add_margin', 'number'],
     ['.ls-az-maxtrades', 'max_trades_day', 'number'],
     ['.ls-az-loss', 'daily_loss_limit', 'number'],
     ['.ls-az-losses', 'max_losses_row', 'number'],
@@ -2389,6 +2403,17 @@
     ['.ls-az-trend-on', 'trend_on', 'check'],
     ['.ls-az-trend', 'trend_sigma', 'number'],
     ['.ls-az-trend-look', 'trend_lookback_min', 'number'],
+    ['.ls-az-calm-on', 'calm_on', 'check'],
+    ['.ls-az-calm', 'calm_pct', 'number'],
+    ['.ls-az-calm-days', 'calm_days', 'number'],
+    ['.ls-az-coint-on', 'coint_on', 'check'],
+    ['.ls-az-coint-adf', 'coint_adf', 'number'],
+    ['.ls-az-coint-hl', 'coint_hl_max_h', 'number'],
+    ['.ls-az-coint-days', 'coint_days', 'number'],
+    ['.ls-az-corr-on', 'corr_on', 'check'],
+    ['.ls-az-corr-min', 'corr_min', 'number'],
+    ['.ls-az-corr-drop', 'corr_max_drop', 'number'],
+    ['.ls-az-corr-days', 'corr_recent_days', 'number'],
     ['.ls-az-hl-min', 'half_life_min_min', 'number'],
     ['.ls-az-hl-max', 'half_life_max_min', 'number'],
     ['.ls-az-stop-on', 'stop_z_on', 'check'],
@@ -3384,12 +3409,18 @@
     if (state === 'IN_POSITION') {
       var held = block.positions || [];
       var first = held[0] || {};
+      var add = block.add || {};
+      var avg = first.averaged || null;
       return 'in ' + positionWords(first, digits) +
-        (held.length > 1 ? ' (+' + (held.length - 1) + ' more)' : '') +
-        ' — TP ' + levelWords(first.tp, first.tp_money, digits) + ' · SL ' +
+        (held.length > 1 ? ' (+' + (held.length - 1) +
+          (avg ? ' add' : ' more') + ')' : '') +
+        ' — TP ' + levelWords(first.tp, avg ? avg.tp_money : first.tp_money,
+                              digits) + ' · SL ' +
         (first.sl === null || first.sl === undefined
           ? (((block.params || {}).stop_loss_on) ? '—' : 'off')
-          : levelWords(first.sl, first.sl_money, digits));
+          : levelWords(first.sl, avg ? avg.sl_money : first.sl_money,
+                       digits)) +
+        addWords(add, block.params || {}, digits);
     }
     if (state === 'BLOCKED') { return 'held: ' + (block.blocked || ''); }
     if (state === 'CONFIRMING') {
@@ -3399,6 +3430,72 @@
     }
     if (state === 'STARTING') { return 'starting…'; }
     return 'watching';
+  }
+
+  function addSizeWords(params) {
+    /* "17.25 " - the spreads an add would go on at, from its own size or
+     * the trade's; "(size not set) " when it has one of its own that is
+     * not set (or its margin is not priced yet). */
+    var qty = (params.add_size_by || 'SAME') === 'SAME' ? params.algo_qty
+      : params.add_qty;
+    if (qty === undefined || qty === null) { return ''; }
+    return qty > 0 ? fmt(qty, 2) + ' ' : '(size not set) ';
+  }
+
+  function addWords(add, params, digits) {
+    /* Where the ADD would go on: the line the spread must have GONE past
+     * (the furthest so far beside it), then the re-entry - or, once past
+     * it, what the add is waiting on. Nothing while adding is off. */
+    if (!add || add.beyond === null || add.beyond === undefined) {
+      return '';
+    }
+    var past = add.side === 'SELL' ? '\u2265 ' : '\u2264 ';
+    return ' · add ' + addSizeWords(params) +
+      (add.reached
+        ? 'on re-entry (went ' + fmt(add.extreme, digits) + ', past ' +
+          fmt(add.beyond, digits) + ')'
+        : 'once past ' + past + fmt(add.beyond, digits) +
+          (add.extreme === null || add.extreme === undefined ? ''
+            : ' (furthest ' + fmt(add.extreme, digits) + ')') +
+          ', then on re-entry');
+  }
+
+  function meanExitWords(pos, mean, params, digits) {
+    /* BACK TO MEAN, where it is on: the mean as a fourth level, and
+     * which of the exits it is. The Algo takes it when the CLOSING price
+     * reaches the mean at or past break-even - so a mean short of the TP
+     * is where the trade comes off first, and a mean not yet past
+     * break-even is not an exit at all (the trade holds for TP or SL). */
+    if (!params.reversion_on) { return ''; }
+    if (mean === null || mean === undefined) { return ' \u00b7 Mean ' + DASH; }
+    var sign = pos.side === 'SELL' ? -1 : 1;
+    var be = pos.break_even, tp = pos.tp;
+    var note;
+    if (be !== null && be !== undefined && sign * (mean - be) < 0) {
+      note = 'not past BE: holds for TP / SL';
+    } else if (tp !== null && tp !== undefined && sign * (mean - tp) >= 0) {
+      note = 'past TP: TP first';
+    } else {
+      note = 'exits here first';
+    }
+    return ' \u00b7 <b>Mean ' + fmt(mean, digits) + '</b> <small>(' + note +
+      ')</small>';
+  }
+
+  function addsHtml(adds, digits) {
+    /* The ADDS, under the trade: where each went on, its size and what
+     * it is worth now. Averaged with the trade, its levels are the
+     * shared ones above, so only its fill is said here. */
+    return adds.map(function (p, i) {
+      return kv('Add ' + (i + 1), 'in @ ' + fmt(p.entry_spread, digits) +
+        ' \u00b7 ' + fmt(p.quantity, 2) + ' \u00b7 net ' +
+        '<span class="' + (p.net_pnl === null || p.net_pnl === undefined
+          ? '' : (p.net_pnl >= 0 ? 'up' : 'down')) + '">' +
+        moneyOr(p.net_pnl) + '</span>' +
+        (p.averaged ? ' \u00b7 averaged: shares the levels above' : ''),
+        '', 'an ADD: its own fill and its own tickets; averaged with the ' +
+        'trade, it comes off with it at the levels above');
+    }).join('');
   }
 
   function levelWords(level, worth, digits) {
@@ -3634,10 +3731,142 @@
         escapeHtml(account || '?') + '\u2019' +
         (info && info.server ? ', server ' + escapeHtml(info.server) : '') +
         '"><b>' + letter + '</b> ' + escapeHtml(symbol || '?') + ' \u00b7 ' +
-        who + '</div>';
+        who + '</div>' +
+        legExpiryHtml(letter, (row.leg_expiry || {})[letter.toLowerCase()],
+                      (row.leg_expiry || {}).warn_days,
+                      (row.positions || []).length);
     }
     return leg('A', row.account_a, row.symbol_a) +
       leg('B', row.account_b, row.symbol_b);
+  }
+
+  var MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug',
+                'Sep', 'Oct', 'Nov', 'Dec'];
+
+  function expiringSoon(left, warnDays) {
+    return left !== null && left !== undefined && (left < 0 ||
+      (warnDays !== null && warnDays !== undefined &&
+       left <= Number(warnDays)));
+  }
+
+  function legExpiryHtml(letter, leg, warnDays, openCount) {
+    /* A leg's expiry, under it: the date in force (typed in the
+     * ladder's carry settings, or MT5's own expiration_time) and the
+     * days left - red inside EXPIRY_WARN_DAYS, with what to do: the
+     * open positions to close or roll before the broker makes the
+     * contract close-only. A leg with no expiry (a spot CFD) shows
+     * nothing at all. */
+    leg = leg || {};
+    var ymd = String(leg.date || '').match(/^(\d{4})-(\d{2})-(\d{2})/);
+    if (!ymd) { return ''; }
+    var date = Number(ymd[3]) + ' ' + MONTHS[Number(ymd[2]) - 1] + ' ' +
+      ymd[1];
+    var left = leg.days_left;
+    var text, cls = '';
+    if (left === null || left === undefined) {
+      text = 'expires ' + date;
+    } else if (left < 0) {
+      text = 'EXPIRED ' + date;
+    } else {
+      text = 'expires ' + date + ' \u00b7 ' + (left === 0 ? 'today'
+        : left + ' day' + (left === 1 ? '' : 's') + ' left');
+    }
+    if (expiringSoon(left, warnDays)) {
+      cls = ' down expiring';
+      text += openCount
+        ? ' \u2014 ' + openCount + ' position' + (openCount === 1 ? ''
+          : 's') + ' open: close or roll'
+        : ' \u2014 roll before entering';
+    }
+    return '<div class="aw-leg-exp' + cls + '" title="Leg ' + letter + ' ' +
+      escapeHtml(leg.symbol || '') + ': expiry ' + (leg.source === 'typed'
+        ? 'typed in this ladder\u2019s carry settings'
+        : 'from MT5 (the contract\u2019s expiration time)') +
+      '. Brokers switch an expiring contract to close-only before this ' +
+      'date: new orders are refused (10044), closes still work">' +
+      escapeHtml(text) + '</div>';
+  }
+
+  function expiryBadge(node, row) {
+    /* The Algo window's title says EXPIRES Nd (or EXPIRED) while either
+     * leg is inside the warning - seen with the window scrolled, or
+     * narrowed to its title. */
+    var expiry = row.leg_expiry || {};
+    var soonest = null;
+    ['a', 'b'].forEach(function (leg) {
+      var left = (expiry[leg] || {}).days_left;
+      if (expiringSoon(left, expiry.warn_days) &&
+          (soonest === null || left < soonest)) {
+        soonest = left;
+      }
+    });
+    var badge = node.querySelector('.aw-expiry');
+    if (!badge) {
+      badge = document.createElement('span');
+      badge.className = 'aw-expiry';
+      var mode = node.querySelector('.aw-mode');
+      mode.parentNode.insertBefore(badge, mode);
+    }
+    badge.hidden = soonest === null;
+    if (soonest === null) { return; }
+    var open = (row.positions || []).length;
+    badge.textContent = soonest < 0 ? 'EXPIRED'
+      : 'EXPIRES ' + (soonest === 0 ? 'TODAY' : soonest + 'd');
+    badge.title = (expiry.warning || 'a leg expires soon') +
+      (open ? ' \u2014 ' + open + ' position' + (open === 1 ? '' : 's') +
+        ' open on this ladder: close or roll them' : '');
+  }
+
+  function betaKv(row) {
+    /* The beta the spread is built with: Spread = B - beta x A. */
+    var beta = row.hedge_ratio;
+    return kv('Beta (\u03b2)', beta === null || beta === undefined ? DASH
+      : String(Number(Number(beta).toPrecision(6))), '',
+      'Spread = leg B \u2212 \u03b2 \u00d7 leg A, at each leg\u2019s mid');
+  }
+
+  function spreadMoneyKv(row, qty) {
+    /* What a move of 0.10 in the spread is worth, in money: k (money
+     * per 1.00 of spread, one Qty - spread_units) x 0.10, then at the
+     * Algo's own qty. Unknown k is "\u2014", never 0. */
+    var k = row.spread_units;
+    if (k === null || k === undefined || !isFinite(k) || !k) {
+      return kv('0.10 move', DASH, '',
+                'not known until leg B\u2019s contract size is');
+    }
+    return kv('0.10 move', money(k * 0.1) + ' / Qty \u00b7 ' +
+      money(k * 0.1 * qty) + ' at ' + fmt(qty, 2) + ' Qty', '',
+      '1.00 of spread = ' + money(k) + ' per Qty (k = leg B\u2019s lots ' +
+      '\u00d7 its contract size)', true);
+  }
+
+  function algoLeverage(row, qty) {
+    /* The trade's leverage: both legs' value (lots x contract x mid)
+     * over the margin MT5 says it ties up, the dearer direction - as
+     * the Algo's own margin sizing reads it. None when either is not
+     * known: never a guess. */
+    var notional = perSpread(row, 'BUY', 'notional');
+    var buy = row.margin_per_spread_buy, sell = row.margin_per_spread_sell;
+    var margin = buy && sell ? Math.max(Number(buy), Number(sell)) : null;
+    if (!notional || !margin) {
+      return {value: null, notional: notional ? notional * qty : null,
+              margin: margin ? margin * qty : null};
+    }
+    return {value: notional / margin, notional: notional * qty,
+            margin: margin * qty};
+  }
+
+  function leverageKv(row, qty) {
+    var lev = algoLeverage(row, qty);
+    return kv('Leverage', lev.value === null ? DASH
+      : fmt(lev.value, 1) + 'x', '',
+      'trade size / trade margin: ' + (lev.value === null
+        ? 'not known yet (' + (lev.margin === null
+          ? 'MT5 has not priced the margin' : 'a leg\u2019s price or ' +
+            'contract size is missing') + ')'
+        : money(lev.notional) + ' / ' + money(lev.margin)) + ' at ' +
+      fmt(qty, 2) + ' Qty. What you make or lose is the SPREAD\u2019s ' +
+      'move, usually far smaller than either leg\u2019s', true);
   }
 
   function marginShare(position) {
@@ -3754,6 +3983,7 @@
 
     // Each leg's account number and broker, small, across the top.
     node.querySelector('.aw-legs').innerHTML = algoLegsHtml(row);
+    expiryBadge(node, row);
 
     // -- SIGNAL & POSITION ------------------------------------------------
     var direction = params.direction || 'BOTH';
@@ -3816,9 +4046,12 @@
     }
     var held = block.positions || [];
     var first = held[0] || null;
+    // The trade and its ADD (LIVE holds them as separate fills): each
+    // size, "SHORT 1.00 + 1.00".
     var position = first
       ? (first.side === 'BUY' ? 'LONG' : 'SHORT') + ' ' +
-        fmt(first.quantity, 2) : 'FLAT';
+        held.map(function (p) { return fmt(p.quantity, 2); }).join(' + ')
+      : 'FLAT';
     var html = '<div class="aw-head">Signal &amp; Position</div>' +
       '<div class="aw-tiles">' + tile('SELL') + tile('BUY') +
       '<div class="aw-pos ' + (first ? (first.side === 'BUY' ? 'long' : 'short')
@@ -3847,8 +4080,12 @@
                   fmt(entry, 2) + (first.combined ? ' avg' : '') +
                   ' \u2192 ' + fmt(now, 2) +
                   (change === null ? '' : ' <small>(' +
-                    (change > 0 ? '+' : '') + fmt(change, 2) + ')</small>'),
-                  '', 'the leg\u2019s fill \u2192 the price it would close at now',
+                    (change > 0 ? '+' : '') + fmt(change, 2) +
+                    (entry ? ', ' + (change > 0 ? '+' : '') +
+                      fmt(change / entry * 100, 2) + '%' : '') +
+                    ')</small>'),
+                  '', 'the leg\u2019s fill \u2192 the price it would close at '
+                  + 'now, and the move in price and %',
                   true);
       }
       html += '<div class="aw-grid">' +
@@ -3873,20 +4110,42 @@
             (first.combined ? ' <small>(oldest)</small>' : '')) +
         kv('Size', fmt(first.quantity, 2) + ' spread(s)') +
         '</div>' +
+        // AVERAGED with an add: one break-even, target and stop for the
+        // whole, and what each is worth to the whole.
+        (first.averaged ? kv('Average', fmt(first.averaged.entry, digits) +
+           ' \u00b7 ' + fmt(first.averaged.quantity, 2) + ' spread(s) in ' +
+           first.averaged.fills + ' fills \u00b7 net ' +
+           moneyOr(first.averaged.net_pnl), '',
+           'the trade and its add, averaged: they share one break-even, ' +
+           'target and stop, and come off together - each fill by its own ' +
+           'tickets') : '') +
         kv('Levels', 'BE ' + fmt(first.break_even, digits) + ' · TP ' +
            (first.tp === null || first.tp === undefined ? DASH
-             : levelWords(first.tp, first.tp_money, digits)) + ' · SL ' +
+             : levelWords(first.tp, first.averaged
+                 ? first.averaged.tp_money : first.tp_money, digits)) +
+           ' · SL ' +
            (first.sl === null || first.sl === undefined
              ? (params.stop_loss_on ? DASH : 'off')
-             : levelWords(first.sl, first.sl_money, digits)) +
+             : levelWords(first.sl, first.averaged
+                 ? first.averaged.sl_money : first.sl_money, digits)) +
+           meanExitWords(first, block.mean, params, digits) +
            (first.stop_mode === 'ATR' || first.target_mode === 'ATR'
              ? ' <small>(ATR ' + fmt(first.entry_atr, digits) + ' at entry: ' +
                (first.target_mode === 'ATR' ? 'TP ' + (first.atr_target_mult || params.atr_target_mult) + '\u00d7' : 'TP %') +
                ', ' + (first.stop_mode === 'ATR' ? 'SL ' + (first.atr_stop_mult || params.atr_stop_mult) + '\u00d7' : 'SL %') +
+               ')</small>' : '') +
+           (first.stop_mode === 'VOL' || first.target_mode === 'VOL'
+             ? ' <small>(daily \u03c3 ' + fmt(first.entry_sigma, digits) + ' at entry: ' +
+               (first.target_mode === 'VOL' ? 'TP ' + (first.vol_target_mult || params.vol_target_mult) + '\u03c3' : 'TP ' + first.target_mode) +
+               ', ' + (first.stop_mode === 'VOL' ? 'SL ' + (first.vol_stop_mult || params.vol_stop_mult) + '\u03c3' : 'SL ' + first.stop_mode) +
                ')</small>' : ''),
            '', 'compare with the CLOSING price: the Sell spread for a LONG, '
            + 'the Buy spread for a SHORT. In brackets: the net P&L of the '
            + 'whole position closing there, after every cost') +
+        (first.stop_held ? kv('Stop held', escapeHtml(first.stop_held),
+           'down', 'a stop is not taken on a shut market\u2019s frozen quote, '
+           + 'nor before the fresh quotes Stop confirm asks for', true) : '') +
+        addsHtml(held.slice(1), digits) +
         fillsHtml(key, first, digits) + coverageHtml(first) +
         (params.progress_bar === false ? '' : progressHtml(first, digits));
     }
@@ -3902,10 +4161,14 @@
       ? 'Trend ' + ((regime.slope || 0) > 0 ? '\u2191' : '\u2193')
       : regime.state === 'RANGE' ? 'Mean-rev'
         : regime.state === 'COLLECTING' ? 'Collect' : DASH;
+    // The Algo's size as it will be sent - what the money rows read.
+    var algoQty = algoSizeQty(row.algo_size) || filters.qty ||
+      params.algo_qty || 1;
     node.querySelector('.aw-stats').innerHTML =
       '<div class="aw-head">Statistics</div><div class="aw-grid">' +
       kv('Mean (EMA)', fmt(block.mean, digits)) +
       kv('Std dev', fmt(block.sigma, digits)) +
+      betaKv(row) + spreadMoneyKv(row, algoQty) +
       kv('ATR(' + (block.atr_period || params.atr_period || 14) + ')',
          fmt(block.atr, digits), '',
          'the average size of one candle\u2019s move in the spread, close ' +
@@ -3942,6 +4205,9 @@
     var trending = regime.state === 'TRENDING';
     var day = block.day || {};
     var last = block.last_blocked;
+    var pointMoney = row.spread_units ? row.spread_units * algoQty : null;
+    var tripPts = pointMoney && cost.total !== null && cost.total !== undefined
+      ? cost.total / pointMoney : null;
     node.querySelector('.aw-filters').innerHTML =
       '<div class="aw-head">Filters</div><div class="aw-badges">' +
       '<div>' + onOff(edge.on, edge.ok, '\u2713', '\u2717',
@@ -3952,6 +4218,13 @@
           ? 'ok' : 'wait')) : badge('OFF', 'off')) +
       '<small>Regime</small></div>' +
       '<div>' + trendBadge(filters.trend || {}) + '<small>Trend</small></div>' +
+      '<div class="aw-calm">' + calmBadge(filters.calm || {}) +
+      '<small>Calm</small></div>' +
+      '<div class="aw-coint">' + cointBadge(filters.coint || {}) +
+      '<small>' + ((filters.coint || {}).on ? 'Coint' : 'Coint \u00b7 watch') +
+      '</small></div>' +
+      '<div class="aw-corr">' + corrBadge(filters.corr || {}) +
+      '<small>Corr</small></div>' +
       '<div>' + badge(filters.ready ? 'YES' : 'NO', filters.ready ? 'ok' : 'wait')
       + '<small>Ready</small></div>' +
       ((band[0] || band[1]) ? '<div>' + badge(
@@ -3965,9 +4238,20 @@
          'expected capture ' + moneyOr(edge.capture) +
          ' (' + (params.edge_capture_frac || 0.5) + ' \u00d7 entry z \u00d7 '
          + '\u03c3) against the round trip, at the entry z', true) +
-      kv('Round trip', moneyOr(cost.total), '',
-         'crossing ' + moneyOr(cost.crossing) + ' + commission ' +
-         moneyOr(cost.commission) + ' + slippage ' + moneyOr(cost.slippage)) +
+      // The round trip, in money and in points of spread at this size
+      // (k x Qty a point), then its parts one row each under it.
+      kv('Round trip', moneyOr(cost.total) +
+         (tripPts === null ? '' : ' \u00b7 ' + fmt(tripPts, 2) + ' pts'),
+         '', 'what one Algo trade costs in and out: the parts below' +
+         (tripPts === null ? '' : ' - ' + fmt(tripPts, 2) +
+           ' points of spread at ' + money(pointMoney) + ' a point'), true) +
+      kv('&nbsp;&nbsp;Commission', moneyOr(cost.commission), '',
+         'this ladder\u2019s commission per lot, BOTH legs, in AND out', true) +
+      kv('&nbsp;&nbsp;Bid-ask', moneyOr(cost.crossing), '',
+         'crossing the spread\u2019s own bid-ask once, at this size', true) +
+      (cost.slippage ? kv('&nbsp;&nbsp;Slippage allowance',
+         moneyOr(cost.slippage), '', 'the allowance set on this ladder: ' +
+         'a buffer, not a broker charge', true) : '') +
       kv('Today', (day.trades || 0) + (params.max_trades_day
           ? '/' + params.max_trades_day : '') + ' trades · ' +
           (day.losses_row || 0) + ' in a row · ' + moneyOr(day.pnl),
@@ -3976,14 +4260,17 @@
                      params.algo_qty || 1, 2) + ' spread(s)' +
          algoSizeWords(row.algo_size), algoSizeTone(row.algo_size),
          algoSizeTitle(row.algo_size), true) +
+      leverageKv(row, algoQty) +
       '</div><div class="aw-blocked"><div class="aw-head2">Last signal blocked'
       + '</div>' + (last
-        ? '<div><b>' + escapeHtml(sideWords(last.side)) + '</b> z ' +
+        ? '<div><b>' + escapeHtml(sideWords(last.side)) + '</b>' +
+          (last.spread === null || last.spread === undefined ? ''
+            : ' @ ' + fmt(last.spread, digits + 2)) + ' z ' +
           signed(last.z) + ' · ' +
           new Date(last.at * 1000).toLocaleTimeString() + '</div><div>' +
           escapeHtml(last.reason || '') + '</div>'
         : '<div class="hint">none yet</div>') + '</div>' +
-      lastOrderHtml(block);
+      lastOrderHtml(block, digits);
   }
 
   function trendBadge(trend) {
@@ -4002,11 +4289,70 @@
     return badge('WAIT', 'wait', why);
   }
 
+  function calmBadge(calm) {
+    /* How far the two legs have moved against each other over the
+     * calm filter's lookback: past the limit, no new trade on either
+     * side. Unmeasured blocks, and says why. */
+    if (!calm.on) { return badge('OFF', 'off'); }
+    var moved = calm.moved_pct;
+    if (moved === null || moved === undefined) {
+      return badge('WAIT', 'wait', 'the ' + calm.days + '-day move is not measured yet' +
+        (calm.note ? ' \u2014 ' + calm.note : '') + ' \u2014 no entry until it is');
+    }
+    var why = 'the legs moved ' + (moved >= 0 ? '+' : '') + moved.toFixed(2) +
+      '% against each other in ' + calm.days + ' days (limit ' + calm.limit + '%)';
+    return calm.state === 'MOVING'
+      ? badge('\u2717', 'bad', why + ' \u2014 no new trade')
+      : badge('\u2713', 'ok', why);
+  }
+
+  function cointBadge(coint) {
+    /* The cointegration gate: is the spread mean-reverting at all over
+     * the last days - an ADF test's t and the half-life it implies.
+     * Always shown; it holds back new entries only when it is switched
+     * on in the settings ("watch" under it says it is not). */
+    var blocks = !!coint.on;
+    var tail = blocks ? ' \u2014 no new trade on either side'
+      : ' \u2014 shown only: it does not block (turn it on in the settings)';
+    if (coint.t === null || coint.t === undefined) {
+      return badge(blocks ? 'WAIT' : '\u2014', blocks ? 'wait' : 'off',
+        'the ' + (coint.days || 7) + '-day test is not measured yet' +
+        (coint.note ? ' \u2014 ' + coint.note : '') +
+        (blocks ? ' \u2014 no entry until it is' : ''));
+    }
+    var hl = coint.half_life_h;
+    var why = 'over ' + coint.days + ' days of 15-min closes: t ' +
+      coint.t.toFixed(2) + ' (pass below ' + coint.limit_t + '), half-life ' +
+      (hl === null || hl === undefined ? 'none (not reverting)'
+        : hl.toFixed(1) + ' h') + ' (pass at most ' + coint.limit_hl_h + ' h)';
+    return coint.state === 'PASS'
+      ? badge('PASS', 'ok', why + ' \u2014 the spread is reverting')
+      : badge('FAIL', blocks ? 'bad' : 'wait', why + tail);
+  }
+
+  function corrBadge(corr) {
+    /* Whether the two legs still move together: their daily moves over
+     * the recent days against the pair's normal. Broken: no new trade
+     * on either side; exits carry on. Unmeasured blocks, and says why. */
+    if (!corr.on) { return badge('OFF', 'off'); }
+    if (corr.recent === null || corr.recent === undefined) {
+      return badge('WAIT', 'wait', (corr.reason || 'the legs\u2019 correlation ' +
+        'is not measured yet') + ' \u2014 no entry until it is');
+    }
+    var why = 'legs\u2019 correlation ' + corr.recent.toFixed(2) + ' over the last ' +
+      corr.recent_days + ' days, normally ' + (corr.long === null ||
+      corr.long === undefined ? DASH : corr.long.toFixed(2)) +
+      ' (floor ' + corr.min + ', max drop ' + corr.max_drop + ')';
+    return corr.state === 'BROKEN'
+      ? badge('\u2717', 'bad', why + ' \u2014 entries paused')
+      : badge(corr.recent.toFixed(2), 'ok', why);
+  }
+
   function sideWords(side) {
     return side === 'SELL' ? 'H to L' : (side === 'BUY' ? 'L to H' : side);
   }
 
-  function lastOrderHtml(block) {
+  function lastOrderHtml(block, digits) {
     /* What the Algo last DID, and what became of it. A refused order
      * used to leave no trace on the screen at all — "Last signal
      * blocked: none yet" over an Algo that had tried, and been refused,
@@ -4017,13 +4363,17 @@
     if (!last) { return html + '<div class="hint">none yet</div></div>'; }
     var what = escapeHtml(last.action || '') + ' ' +
       escapeHtml(sideWords(last.side)) +
+      // The spread the order went at: the bid for a SELL, the offer
+      // for a BUY.
+      (last.spread === null || last.spread === undefined ? ''
+        : ' @ ' + fmt(last.spread, (digits === undefined ? 2 : digits) + 2)) +
       (last.z === null || last.z === undefined ? '' : ' z ' + signed(last.z)) +
       ' · ' + new Date(last.at * 1000).toLocaleTimeString();
     var outcome;
     if (last.mode !== 'LIVE') {
       outcome = '<div class="hint">signal — nothing sent</div>';
     } else if (last.done) {
-      outcome = '<div class="up">sent — done</div>';
+      outcome = '<div class="up">LIVE — sent, done</div>';
     } else {
       outcome = '<div class="down">REFUSED — ' +
         escapeHtml(last.result || 'no reason given') + '</div>';
@@ -4520,6 +4870,15 @@
         }
       });
     });
+    // M: the Algo's mean (its band's middle) while a position is on -
+    // where the spread is expected to revert to. Visual only.
+    var heldNow = ((row.algo_block || {}).positions || []).length ||
+      (row.positions || []).length;
+    var meanNow = (row.algo_block || {}).mean;
+    if (heldNow && meanNow !== null && meanNow !== undefined &&
+        isFinite(meanNow)) {
+      levelMarks.push({tag: 'M', at: meanNow, cls: 'mean'});
+    }
     var half = (row.increment || 0.01) / 2;
 
     var out = [];
@@ -8599,8 +8958,11 @@
     tidyWindows: tidyWindows, tileWindows: tileWindows, sound: sound,
     moneyToSpreads: moneyToSpreads, qtyUnit: qtyUnit,
     sizingPane: sizingPane, sizingRow: sizingRow,
+    meanExitWords: meanExitWords, addSizeWords: addSizeWords,
+    addWords: addWords,
     sizingMarket: sizingMarket, sizingSheetHtml: sizingSheetHtml,
     showFairWindow: showFairWindow, setAlgo: setAlgo,
-    toastOutcome: toastOutcome
+    toastOutcome: toastOutcome,
+    legExpiryHtml: legExpiryHtml, expiryBadge: expiryBadge
   };
 })();

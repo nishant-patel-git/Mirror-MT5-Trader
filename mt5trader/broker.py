@@ -439,10 +439,11 @@ class BrokerSession:
         return out or None
 
     #: Minutes -> MT5's own timeframe constant name. Only these: they are
-    #: the candles the Algo offers.
+    #: the candles the Algo offers, and the daily bars the Algo's
+    #: correlation-break filter reads.
     TIMEFRAMES = {1: 'TIMEFRAME_M1', 5: 'TIMEFRAME_M5', 15: 'TIMEFRAME_M15',
                   30: 'TIMEFRAME_M30', 60: 'TIMEFRAME_H1',
-                  240: 'TIMEFRAME_H4'}
+                  240: 'TIMEFRAME_H4', 1440: 'TIMEFRAME_D1'}
 
     def rates(self, symbol, timeframe_min, count):
         """The last `count` bars of `symbol`, oldest first, or None.

@@ -667,7 +667,7 @@
             <span>Z-stop at</span>
             <input type="checkbox" class="ls-az-stop-on">
             <input class="ls-az-stop" type="number" min="0" step="0.1"></label>
-          <label class="lsf check-row" title="Also signal EXIT when z crosses back through 0 while the position is at or above break-even after costs.">
+          <label class="lsf check-row" title="Also signal EXIT when z crosses back through 0 while the position is at or above break-even after costs. ON for a new ladder; a ladder set up before it was the default keeps the OFF it had.">
             <span>Back to mean</span>
             <input type="checkbox" class="ls-az-revert-on"></label>
           <label class="lsf" title="One Algo trade, in spreads: 1 = this ladder&#8217;s Leg A lots / Leg B lots. Its own number — the keypad does not change it.">
@@ -677,6 +677,26 @@
             <span>Algo margin $</span>
             <input class="ls-az-margin" type="number" min="0" step="100"
                    placeholder="0 = off"></label>
+          <label class="lsf check-row" title="ADD one more trade on the same side while the Algo&#8217;s trade is on (off by default): taken on the normal entry signal (with re-entry: armed at the entry z, entered coming back inside the band) - never into the spike itself - with every entry gate, only once the spread has GONE this many sigma past the entry, and only at a price no worse than that entry. MARKET both legs, as the trade. In LIVE the trade and its add are ONE averaged position: one break-even, target and stop, and they come off together, each fill by its own tickets.">
+            <span>Add at &sigma; past</span>
+            <input type="checkbox" class="ls-az-add-on">
+            <input class="ls-az-add-sigma" type="number" min="0.1" step="0.1"></label>
+          <label class="lsf" title="The most adds to one trade. 1: never more than two Algo positions on the ladder. The ladder&#8217;s Max positions holds an add too.">
+            <span>Most adds</span>
+            <input class="ls-az-max-adds" type="number" min="0" step="1"></label>
+          <label class="lsf" title="How big an ADD is. Same as trade: whatever sizes the Algo trade (Algo qty, or Algo margin $). Qty: the Add qty below. Total margin: the margin one add may tie up, both legs, as the MT5 terminals price it - worked out into spreads on every poll, rounded down; the add waits while MT5 has not priced it.">
+            <span>Add size by</span>
+            <select class="ls-az-add-size-by">
+              <option value="SAME">Same as trade</option>
+              <option value="QTY">Qty</option>
+              <option value="MARGIN">Total margin $</option>
+            </select></label>
+          <label class="lsf" title="With Add size by = Qty: one add, in spreads.">
+            <span>Add qty</span>
+            <input class="ls-az-add-qty" type="number" min="0" step="0.01"></label>
+          <label class="lsf" title="With Add size by = Total margin: the margin ONE add may tie up, both legs together, as MT5 prices it.">
+            <span>Add margin $</span>
+            <input class="ls-az-add-margin" type="number" min="0" step="100"></label>
           <label class="lsf" title="Entries stop for the rest of the day after this many Algo trades. 0 = no limit.">
             <span>Max trades/day</span>
             <input class="ls-az-maxtrades" type="number" min="0" step="1"></label>
@@ -703,6 +723,33 @@
           <label class="lsf" title="How far back the trend filter measures the middle's move, in minutes.">
             <span>Trend lookback (min)</span>
             <input class="ls-az-trend-look" type="number" min="15" step="15"></label>
+          <label class="lsf check-row" title="Calm market: no new trade, on either side, while the two legs' price ratio has moved this many % or more over the lookback - a pair re-rating on news is not mean-reverting. Read off MT5's 1-hour bars of both legs every 15 minutes; until it is measured, no entry. Exits are never held back.">
+            <span>Calm filter (%)</span>
+            <input type="checkbox" class="ls-az-calm-on">
+            <input class="ls-az-calm" type="number" min="0.1" step="0.1"></label>
+          <label class="lsf" title="How far back the calm filter measures the legs' ratio move, in days (at most 30).">
+            <span>Calm lookback (days)</span>
+            <input class="ls-az-calm-days" type="number" min="1" max="30" step="1"></label>
+          <label class="lsf check-row" title="Cointegration gate: over the lookback's 15-minute closes of the spread (MT5 history), an ADF test asks whether it really comes back to its mean (t below this: -2.86 is 95 % confidence) and how fast (the half-life below). Always measured and shown on the Coint chip. Ticked, it BLOCKS new entries on either side while the test fails or is not measured yet; unticked, it only shows. Exits are never held back.">
+            <span>Coint block (t)</span>
+            <input type="checkbox" class="ls-az-coint-on">
+            <input class="ls-az-coint-adf" type="number" max="-0.5" step="0.01"></label>
+          <label class="lsf" title="The cointegration gate passes only when the spread's half-life - how long it takes to close half a gap to its mean - is at most this many hours.">
+            <span>Coint max HL (h)</span>
+            <input class="ls-az-coint-hl" type="number" min="1" step="1"></label>
+          <label class="lsf" title="How far back the cointegration gate tests the spread, in days (at most 30).">
+            <span>Coint days</span>
+            <input class="ls-az-coint-days" type="number" min="1" max="30" step="1"></label>
+          <label class="lsf check-row" title="Correlation break: no new trade, on either side, while the two legs stop moving together - their daily moves over the recent days correlate under this floor, or fall more than the drop below the pair&#8217;s own normal (60 days of daily closes). A spread whose legs have come apart is not a hedge. Read off both legs&#8217; MT5 daily bars; until it is measured, no entry. Exits are never held back.">
+            <span>Corr. break floor</span>
+            <input type="checkbox" class="ls-az-corr-on">
+            <input class="ls-az-corr-min" type="number" min="-1" max="1" step="0.05"></label>
+          <label class="lsf" title="Correlation break: pause when the recent correlation of the legs is this much below its normal (whole window). 0 = only the floor.">
+            <span>Corr. max drop</span>
+            <input class="ls-az-corr-drop" type="number" min="0" max="2" step="0.05"></label>
+          <label class="lsf" title="Correlation break: how many recent days of the legs&#8217; daily moves are compared with the normal (5 to 60).">
+            <span>Corr. recent (days)</span>
+            <input class="ls-az-corr-days" type="number" min="5" max="60" step="1"></label>
           <label class="lsf" title="No entry when the spread reverts faster than this (minutes) — noise. 0 = off.">
             <span>Half-life min (min)</span>
             <input class="ls-az-hl-min" type="number" min="0" step="1"></label>
@@ -717,17 +764,19 @@
                same distance on a quiet day and a wild one; an ATR stop
                sizes itself to the market. Measured from break-even and
                frozen when the trade opens, either way. -->
-          <label class="lsf" title="How the stop loss is sized. % of margin: the SL % margin above. ATR: a multiple of the spread's average true range (close to close, on the Algo's candles) - wider when the spread is busy, tighter when it is quiet. Frozen when the trade opens.">
+          <label class="lsf" title="How the stop loss is sized. % of margin: the SL % margin above. ATR: a multiple of the spread's average true range (close to close, on the Algo's candles) - wider when the spread is busy, tighter when it is quiet. VOL: a multiple of the spread's DAILY sigma (from both legs' MT5 daily bars) - sized to how far it really moves in a day; no entry until it is measured. Frozen when the trade opens.">
             <span>Stop sized by</span>
             <select class="ls-az-stop-mode">
               <option value="MARGIN">% of margin</option>
               <option value="ATR">ATR</option>
+              <option value="VOL">VOL (daily &#963;)</option>
             </select></label>
-          <label class="lsf" title="How the take-profit is sized. % of margin: this ladder's TP % of margin. ATR: a multiple of the spread's ATR. Frozen when the trade opens.">
+          <label class="lsf" title="How the take-profit is sized. % of margin: this ladder's TP % of margin. ATR: a multiple of the spread's ATR. VOL: a multiple of its daily sigma. Frozen when the trade opens.">
             <span>Target sized by</span>
             <select class="ls-az-target-mode">
               <option value="MARGIN">% of margin</option>
               <option value="ATR">ATR</option>
+              <option value="VOL">VOL (daily &#963;)</option>
             </select></label>
           <label class="lsf" title="How many candles the ATR averages over - 14 is the usual, 21 is slower and steadier. The Algo takes no entry in ATR mode until it has this many closed candles plus one.">
             <span>ATR period (candles)</span>
@@ -738,18 +787,30 @@
           <label class="lsf" title="Take-profit = break-even plus this many ATRs (ATR mode).">
             <span>Target x ATR</span>
             <input class="ls-az-atr-target" type="number" min="0.1" step="0.1"></label>
+          <label class="lsf" title="Stop loss = break-even less this many DAILY sigmas of the spread (VOL mode). 2.5 is a wide start: a normal day does not reach it.">
+            <span>Stop x daily &#963;</span>
+            <input class="ls-az-vol-stop" type="number" min="0.1" step="0.1"></label>
+          <label class="lsf" title="Take-profit = break-even plus this many DAILY sigmas of the spread (VOL mode).">
+            <span>Target x daily &#963;</span>
+            <input class="ls-az-vol-target" type="number" min="0.1" step="0.1"></label>
+          <label class="lsf check-row" title="No stop on a shut market's quote: a STOP (stop loss, z-stop) is not taken while this ladder's own hours say closed or in its break AND a leg's quote has stopped moving (the stale limit) - a frozen quote is not a price, and MT5 refuses the close there (10018 Market closed). The breach is held and said; it is judged again on the first live quote. A ladder with no hours of its own, or a quote still ticking, is never held. Targets, kills, flattens and manual closes are never held.">
+            <span>Hold stop while shut</span>
+            <input type="checkbox" class="ls-az-stop-shut"></label>
+          <label class="lsf" title="A stop must be breached on this many CONSECUTIVE fresh quotes before it fires; a breach that comes back in between is forgotten. 1 = the first quote (as always). Raising it DELAYS every stop by that many quotes - in a fast market that is money. Targets never wait.">
+            <span>Stop confirm (quotes)</span>
+            <input class="ls-az-stop-confirm" type="number" min="1" max="20" step="1"></label>
           <!-- EACH SIDE'S OWN EXITS. Blank is the ladder's own value
                above; a trade keeps the levels it was given when it
                opened. -->
           <div class="lsf-side-note hint">Per side - H to L | L to H. Blank uses the value above.</div>
           <label class="lsf side-pair" title="Stop sized by for H to L (left) and L to H (right). Blank = the ladder&#39;s own.">
             <span>SL by</span>
-            <select class="ls-az-stop-mode-sell" title="blank = the ladder&#39;s own"><option value="">same</option><option value="MARGIN">%</option><option value="ATR">ATR</option></select>
-            <select class="ls-az-stop-mode-buy" title="blank = the ladder&#39;s own"><option value="">same</option><option value="MARGIN">%</option><option value="ATR">ATR</option></select></label>
+            <select class="ls-az-stop-mode-sell" title="blank = the ladder&#39;s own"><option value="">same</option><option value="MARGIN">%</option><option value="ATR">ATR</option><option value="VOL">VOL</option></select>
+            <select class="ls-az-stop-mode-buy" title="blank = the ladder&#39;s own"><option value="">same</option><option value="MARGIN">%</option><option value="ATR">ATR</option><option value="VOL">VOL</option></select></label>
           <label class="lsf side-pair" title="Target sized by for H to L (left) and L to H (right). Blank = the ladder&#39;s own.">
             <span>TP by</span>
-            <select class="ls-az-target-mode-sell" title="blank = the ladder&#39;s own"><option value="">same</option><option value="MARGIN">%</option><option value="ATR">ATR</option></select>
-            <select class="ls-az-target-mode-buy" title="blank = the ladder&#39;s own"><option value="">same</option><option value="MARGIN">%</option><option value="ATR">ATR</option></select></label>
+            <select class="ls-az-target-mode-sell" title="blank = the ladder&#39;s own"><option value="">same</option><option value="MARGIN">%</option><option value="ATR">ATR</option><option value="VOL">VOL</option></select>
+            <select class="ls-az-target-mode-buy" title="blank = the ladder&#39;s own"><option value="">same</option><option value="MARGIN">%</option><option value="ATR">ATR</option><option value="VOL">VOL</option></select></label>
           <label class="lsf side-pair" title="SL % margin for H to L (left) and L to H (right). Blank = the ladder&#39;s own.">
             <span>SL %</span>
             <input class="ls-az-sl-sell" type="number" min="0" step="0.1" placeholder="H to L">
@@ -766,6 +827,14 @@
             <span>TP ATR</span>
             <input class="ls-az-atr-target-sell" type="number" min="0" step="0.1" placeholder="H to L">
             <input class="ls-az-atr-target-buy" type="number" min="0" step="0.1" placeholder="L to H"></label>
+          <label class="lsf side-pair" title="Stop x daily sigma for H to L (left) and L to H (right). Blank = the ladder&#39;s own.">
+            <span>SL &#963;</span>
+            <input class="ls-az-vol-stop-sell" type="number" min="0" step="0.1" placeholder="H to L">
+            <input class="ls-az-vol-stop-buy" type="number" min="0" step="0.1" placeholder="L to H"></label>
+          <label class="lsf side-pair" title="Target x daily sigma for H to L (left) and L to H (right). Blank = the ladder&#39;s own.">
+            <span>TP &#963;</span>
+            <input class="ls-az-vol-target-sell" type="number" min="0" step="0.1" placeholder="H to L">
+            <input class="ls-az-vol-target-buy" type="number" min="0" step="0.1" placeholder="L to H"></label>
           <label class="lsf check-row" title="While a position is on: a bar from the stop loss to the take-profit, with the entry marked and the closing price on it.">
             <span>Progress bar</span>
             <input type="checkbox" class="ls-az-progress"></label>

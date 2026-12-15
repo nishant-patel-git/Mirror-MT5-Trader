@@ -388,7 +388,11 @@ def test_the_signals_export_as_csv_with_blanks_not_zeros(web):
 def test_the_defaults_reach_the_screen(config, pair, legs):
     coordinator = engine(config, legs)
     row = coordinator.snapshot()['pairs'][pair.key]
-    assert row['algo_params'] == algo.DEFAULT_PARAMS
+    # A ladder saved before Back to mean became the default keeps the
+    # OFF it had (`config.LADDER_PINNED_DEFAULTS`); every other default
+    # reaches the screen as it is.
+    assert row['algo_params'] == dict(algo.DEFAULT_PARAMS,
+                                      reversion_on=False)
 
 
 def test_a_new_threshold_keeps_the_band(config, pair, legs):
