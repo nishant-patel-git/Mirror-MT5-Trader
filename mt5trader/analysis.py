@@ -796,7 +796,8 @@ def attach_costs(journal, positions, fills):
     of = {p.get('position_id'): p for p in positions or ()}
     tally = {'bid_ask': 0.0, 'bid_ask_trades': 0, 'commission': 0.0,
              'swap': 0.0, 'fee': 0.0, 'measured': 0, 'estimated': 0,
-             'trades': 0, 'deals': 0}
+             'trades': 0, 'deals': 0, 'gross': 0.0, 'costs_on_gross': 0.0,
+             'gross_trades': 0}
     for row in journal or ():
         position = of.get(row.get('position_id')) or {}
         width = position.get('entry_width')
@@ -833,6 +834,20 @@ def attach_costs(journal, positions, fills):
         row['round_trip'] = (None if row['bid_ask'] is None
                              or row['charges'] is None
                              else round(row['bid_ask'] + row['charges'], 2))
+        # COSTS AS A SHARE OF THE GROSS: what the charges MT5 booked
+        # (commission, swap, fee) took out of what the spread move made.
+        # Only for a move that made money - a share of a loss says
+        # nothing - and only where both were measured. The bid-ask is
+        # not in it: it is already inside the gross.
+        gross = row.get('gross_pnl')
+        row['costs_pct_gross'] = (
+            round(100.0 * row['charges'] / gross, 2)
+            if row['charges'] is not None and gross and gross > 0
+            else None)
+        if row['charges'] is not None and gross is not None:
+            tally['gross'] += gross
+            tally['costs_on_gross'] += row['charges']
+            tally['gross_trades'] += 1
         if row['bid_ask'] is not None:
             tally['bid_ask'] += row['bid_ask']
             tally['bid_ask_trades'] += 1
@@ -851,6 +866,15 @@ def attach_costs(journal, positions, fills):
     tally['charges'] = round(tally['commission'] + tally['swap'] +
                              tally['fee'], 2)
     tally['round_trip'] = round(tally['bid_ask'] + tally['charges'], 2)
+    # Over the window: every measured trade's charges over their summed
+    # gross - None (a dash) when nothing was measured or the moves lost
+    # in all, never a negative share.
+    gross = tally['gross']
+    tally['gross'] = (round(gross, 2) if tally['gross_trades'] else None)
+    tally['costs_pct_gross'] = (
+        round(100.0 * tally.pop('costs_on_gross') / gross, 2)
+        if tally['gross_trades'] and gross > 0 else None)
+    tally.pop('costs_on_gross', None)
     return tally
 
 def algo_z(events):
@@ -882,12 +906,22 @@ def algo_z(events):
 
 
 def report(positions, events=(), shadows=(), excursions=None, now=0.0,
-           capital=0.0):
+           capital=0.0, start_equity=None, period_start=None):
     """Everything the tab shows, from what is recorded. `capital`: what
-    the trader manages (CAPITAL_MANAGED), 0 when not set."""
+    the trader manages (CAPITAL_MANAGED), 0 when not set. `start_equity`:
+    the equity when the period began, which the time-weighted return is
+    chained from (the capital when not given); `period_start`: when the
+    period began, so its quiet first days count as days."""
     positions = list(positions or ())
     entry_z, exit_z = algo_z(events)
+    trips = journal(positions, entry_z, exit_z, capital)
+    base = start_equity if start_equity else capital
     return {'summary': summary(positions, capital),
+            'risk': risk_ratios(trips),
+            'performance': performance(trips, base, now or None,
+                                       period_start),
+            'who': who_split(trips),
+            'period_start': period_start, 'start_equity': base or None,
             'drawdown': drawdown(positions, capital),
             'stop_study': stop_study(positions, capital),
             'excursion': excursion_rows(positions),
@@ -895,7 +929,250 @@ def report(positions, events=(), shadows=(), excursions=None, now=0.0,
             'shadow': shadow_summary(shadows),
             'z_excursions': {key: excursions_view(data, now)
                              for key, data in (excursions or {}).items()},
-            'journal': journal(positions, entry_z, exit_z, capital)}
+            'journal': trips}
+
+
+# -- the statistics an allocator reads (from Stat_Arb_W3) ---------------------
+
+def _ratios(returns, scale=1.0):
+    """(Sharpe, Sortino) of a list of returns: the mean over the
+    standard deviation, and over the DOWNSIDE deviation (the losses
+    only, against zero), times `scale`. None where there are too few or
+    no spread."""
+    n = len(returns)
+    if n < 2:
+        return None, None
+    mean = sum(returns) / n
+    var = sum((r - mean) ** 2 for r in returns) / (n - 1)
+    down = (sum(min(r, 0.0) ** 2 for r in returns) / n) ** 0.5
+    sharpe = mean / var ** 0.5 * scale if var > 0 else None
+    sortino = mean / down * scale if down > 0 else None
+    return (None if sharpe is None else round(sharpe, 2),
+            None if sortino is None else round(sortino, 2))
+
+
+def risk_ratios(trips):
+    """SHARPE AND SORTINO PER TRADE, on margin: each trade's net over
+    the margin it tied up, not annualised - the like-for-like reading
+    across ladders and sizes. Risk-free 0; None with fewer than two."""
+    on_margin = [t['pct_margin'] / 100.0 for t in trips or ()
+                 if t.get('pnl') is not None
+                 and t.get('pct_margin') is not None]
+    out = {'trades': len(on_margin), 'trade_sharpe': None,
+           'trade_sortino': None, 'avg_on_margin': None}
+    if on_margin:
+        out['avg_on_margin'] = round(100.0 * sum(on_margin) /
+                                     len(on_margin), 3)
+        out['trade_sharpe'], out['trade_sortino'] = _ratios(on_margin)
+    return out
+
+
+def _median(values):
+    values = sorted(v for v in values if v is not None)
+    n = len(values)
+    if not n:
+        return None
+    mid = n // 2
+    return values[mid] if n % 2 else (values[mid - 1] + values[mid]) / 2.0
+
+
+def daily_returns(trips, start_equity, first_day=None, last_day=None,
+                  gross=False):
+    """[(UTC day, P&L, return)] from the first day to the last, each
+    day's closed net over the EQUITY at the start of that day (the
+    starting equity plus everything closed before it) - the returns a
+    time-weighted return is chained from. A day with no trade is a
+    return of 0: the capital was still there. `gross`: the day's result
+    before commission and swap, on the same equity (which still moves by
+    the net).
+
+    MT5's deposits and withdrawals are not on this desk's record, so a
+    transfer is not taken out: the equity runs from `start_equity` on
+    the trades alone."""
+    closed = [t for t in trips or () if t.get('pnl') is not None
+              and t.get('closed_at') is not None]
+    if not closed or not start_equity or start_equity <= 0:
+        return []
+    by_day, made = {}, {}
+    for t in closed:
+        day = int(t['closed_at'] // 86400)
+        made[day] = made.get(day, 0.0) + t['pnl']
+        value = t.get('gross_pnl') if gross else t['pnl']
+        by_day[day] = by_day.get(day, 0.0) + float(value or 0.0)
+    first = min(made) if first_day is None else min(first_day, min(made))
+    last = max(made) if last_day is None else max(last_day, max(made))
+    equity, out = float(start_equity), []
+    for day in range(first, last + 1):
+        pnl = by_day.get(day, 0.0)
+        out.append((day, pnl, pnl / equity if equity > 0 else 0.0))
+        equity += made.get(day, 0.0)
+    return out
+
+
+def sharpe_annual(returns, per_year=365.0):
+    """(Sharpe, Sortino, standard error of the Sharpe), annualised from
+    daily returns, risk-free 0. Calendar days, weekends included at a
+    return of 0, so the scale is sqrt(365) - the same reading as 252
+    trading days with the quiet days left out. The standard error is
+    Lo's (2002): sqrt((1 + SR^2 / 2) / n) per day, annualised - with a
+    few weeks of days it is as large as the Sharpe itself."""
+    n = len(returns)
+    sharpe, sortino = _ratios(returns, math.sqrt(per_year))
+    if sharpe is None:
+        return None, sortino, None
+    daily = sharpe / math.sqrt(per_year)
+    se = math.sqrt((1.0 + daily * daily / 2.0) / n) * math.sqrt(per_year)
+    return sharpe, sortino, round(se, 2)
+
+
+#: Days in an average month (365.25 / 12).
+MONTH_DAYS = 30.4375
+
+
+def scaled_returns(return_pct, days):
+    """(monthly %, annualised %) from a return over `days`, compounded:
+    (1 + r) ** (30.44 / days) - 1 and (1 + r) ** (365 / days) - 1. A
+    PROJECTION of the period's pace, not a forecast; None under a day."""
+    if return_pct is None or not days or days < 1:
+        return None, None
+    growth = 1.0 + return_pct / 100.0
+    if growth <= 0:
+        return -100.0, -100.0
+    try:
+        return (round((growth ** (MONTH_DAYS / days) - 1.0) * 100.0, 2),
+                round((growth ** (365.0 / days) - 1.0) * 100.0, 2))
+    except OverflowError:
+        return (round((growth ** (MONTH_DAYS / days) - 1.0) * 100.0, 2),
+                float('inf'))
+
+
+def performance(trips, start_equity, now=None, period_start=None):
+    """THE STATISTICS AN ALLOCATOR READS, on the trades given:
+
+    - RETURNS, TIME-WEIGHTED: each day's net over the equity at the
+      start of that day, chained. Annualised only over a year (a
+      part-year return is never annualised); under it, the pace
+      compounded to a month and a year, said as a projection.
+    - RISK: volatility and Sharpe / Sortino from those daily returns,
+      annualised, risk-free 0, with the Sharpe's standard error; the
+      deepest fall of the equity from a peak, trade by trade, as a % of
+      that peak; best and worst day; the share of trading days that
+      made money.
+    - TRADES: win rate, profit factor, expectancy and the MEDIAN trade,
+      the payoff ratio, and the return on margin WEIGHTED by the margin
+      each trade used.
+
+    Without a starting equity (no capital set, no balance read) the
+    returns and the ratios on them are None - unmeasured, not zero."""
+    closed = sorted((t for t in trips or () if t.get('pnl') is not None
+                     and t.get('closed_at') is not None),
+                    key=lambda t: t['closed_at'])
+    out = {'trades': len(closed), 'start_equity': start_equity or None}
+    if not closed:
+        return out
+    first_day = int(period_start // 86400) if period_start else None
+    last_day = int(now // 86400) if now else None
+    days = daily_returns(closed, start_equity, first_day, last_day)
+    rets = [r for _d, _p, r in days]
+    if rets:
+        growth = 1.0
+        for r in rets:
+            growth *= 1.0 + r
+        out['days'] = len(rets)
+        out['twr'] = round((growth - 1.0) * 100.0, 3)
+        gross_days = daily_returns(closed, start_equity, first_day,
+                                   last_day, gross=True)
+        gross_growth = 1.0
+        for _d, _p, r in gross_days:
+            gross_growth *= 1.0 + r
+        # Only where every trade's gross was measured: a missing one
+        # would be read as a gross of 0.
+        out['twr_gross'] = (round((gross_growth - 1.0) * 100.0, 3)
+                            if all(t.get('gross_pnl') is not None
+                                   for t in closed) else None)
+        out['daily'] = [(d, round(p, 2), r) for d, p, r in days]
+        out['annualised'] = (round((growth ** (365.0 / len(rets)) - 1.0)
+                                   * 100.0, 2) if len(rets) >= 365
+                             else None)
+        out['monthly'], out['annual_pace'] = scaled_returns(
+            (growth - 1.0) * 100.0, len(rets))
+        if out['annual_pace'] == float('inf'):
+            out['annual_pace'] = 1e12
+        if len(rets) >= 2:
+            mean = sum(rets) / len(rets)
+            var = sum((r - mean) ** 2 for r in rets) / (len(rets) - 1)
+            out['volatility'] = round(math.sqrt(var) * math.sqrt(365.0)
+                                      * 100.0, 2)
+        out['sharpe'], out['sortino'], out['sharpe_se'] = \
+            sharpe_annual(rets)
+        traded = [p for _d, p, _r in days if p]
+        out['traded_days'] = len(traded)
+        out['positive_days'] = (round(100.0 * sum(1 for p in traded
+                                                  if p > 0) / len(traded), 1)
+                                if traded else None)
+        out['best_day'] = round(max(rets) * 100.0, 3)
+        out['worst_day'] = round(min(rets) * 100.0, 3)
+        out['end_equity'] = round(start_equity + sum(
+            t['pnl'] for t in closed), 2)
+        # Max drawdown on the EQUITY, trade by trade, as a % of its peak.
+        equity = peak = float(start_equity)
+        worst = 0.0
+        for t in closed:
+            equity += t['pnl']
+            peak = max(peak, equity)
+            worst = max(worst, (peak - equity) / peak if peak > 0 else 0.0)
+        out['max_dd_pct'] = round(worst * 100.0, 3)
+        out['return_over_dd'] = (round(out['twr'] / (worst * 100.0), 2)
+                                 if worst > 0 else None)
+    pnls = [t['pnl'] for t in closed]
+    wins = [p for p in pnls if p > 0]
+    losses = [p for p in pnls if p <= 0]
+    out['win_rate'] = round(100.0 * len(wins) / len(pnls), 1)
+    out['profit_factor'] = (round(sum(wins) / -sum(losses), 2)
+                            if losses and sum(losses) < 0 else None)
+    out['expectancy'] = round(sum(pnls) / len(pnls), 2)
+    out['median_trade'] = round(_median(pnls), 2)
+    out['payoff'] = (round((sum(wins) / len(wins)) /
+                           -(sum(losses) / len(losses)), 2)
+                     if wins and losses and sum(losses) < 0 else None)
+    based = [t for t in closed if t.get('margin')]
+    used = sum(float(t['margin']) for t in based)
+    out['margin_weighted'] = (round(sum(t['pnl'] for t in based) / used
+                                    * 100.0, 3) if used else None)
+    out['median_on_margin'] = (None if not based else round(_median(
+        [t.get('pct_margin') for t in based]), 3))
+    out['median_held'] = _median(t.get('held_sec') for t in closed
+                                 if t.get('held_sec'))
+    return out
+
+
+def who_split(trips):
+    """THE ALGO AGAINST THE TRADER: the closed trades split by who put
+    them on - trades, won, net, gross, the commission and swap between
+    them, and the return on the margin each side used. Each side is its
+    own book. A side with no measured trade reads None, not 0."""
+    out = {}
+    for source in ('ALGO', 'MANUAL'):
+        rows = [t for t in trips or ()
+                if (t.get('source') or 'MANUAL') == source]
+        priced = [t for t in rows if t.get('pnl') is not None]
+        based = [t for t in priced if t.get('margin')]
+        used = sum(float(t['margin']) for t in based)
+        grosses = [t['gross_pnl'] for t in priced
+                   if t.get('gross_pnl') is not None]
+        out[source] = {
+            'count': len(rows), 'closed': len(priced),
+            'won': sum(1 for t in priced if t['pnl'] > 0),
+            'win_rate': _rate(sum(1 for t in priced if t['pnl'] > 0),
+                              len(priced)),
+            'net': (round(sum(t['pnl'] for t in priced), 2)
+                    if priced else None),
+            'gross': round(sum(grosses), 2) if grosses else None,
+            'on_margin': (round(sum(t['pnl'] for t in based) / used
+                                * 100.0, 3) if used else None),
+            'median_trade': (None if not priced else
+                             round(_median(t['pnl'] for t in priced), 2))}
+    return out
 
 
 #: The windows the volume is counted over: the broker's own TODAY, and
@@ -966,8 +1243,15 @@ def notional_traded(fills, sizes, now, date=None, date_ms=None):
         return at >= since[period]
 
     def cell():
+        # `open` / `close`: the same, the deals that OPENED a position
+        # apart from those that CLOSED one (MT5's own DEAL_ENTRY_IN /
+        # OUT) - 1 lot bought and sold to close is 2 lots traded.
         return {'notional': 0.0, 'lots': 0.0, 'fills': 0, 'unpriced': 0,
-                'a': 0.0, 'b': 0.0}
+                'a': 0.0, 'b': 0.0,
+                'open': {'notional': 0.0, 'lots': 0.0, 'fills': 0,
+                         'unpriced': 0},
+                'close': {'notional': 0.0, 'lots': 0.0, 'fills': 0,
+                          'unpriced': 0}}
 
     def cells():
         return {k: cell() for k, _ in periods}
@@ -987,15 +1271,22 @@ def notional_traded(fills, sizes, now, date=None, date_ms=None):
                                   cells())
         account = by_account.setdefault(fill.get('account') or '?', cells())
         leg = (fill.get('leg') or '').lower()
+        end = 'close' if str(fill.get('entry') or '').lower() in (
+            'close', 'out', 'out_by') else 'open'
         for period, _label in periods:
             if not in_period(period, at, stamp):
                 continue
             for target in (pair[period], account[period], total[period]):
                 target['fills'] += 1
                 target['lots'] += volume
+                side = target[end]
+                side['fills'] += 1
+                side['lots'] += volume
                 if notional is None:
                     target['unpriced'] += 1
+                    side['unpriced'] += 1
                     continue
+                side['notional'] += notional
                 target['notional'] += notional
                 if leg in ('a', 'b'):
                     target[leg] += notional
@@ -1004,6 +1295,9 @@ def notional_traded(fills, sizes, now, date=None, date_ms=None):
         for c in group.values():
             for name in ('notional', 'lots', 'a', 'b'):
                 c[name] = round(c[name], 2)
+            for side in (c['open'], c['close']):
+                side['notional'] = round(side['notional'], 2)
+                side['lots'] = round(side['lots'], 4)
 
     def listed(rows, key):
         return [dict(c, **{key: name}) for name, c in sorted(rows.items())

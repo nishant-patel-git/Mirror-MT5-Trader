@@ -2727,3 +2727,44 @@ td.bid.ticked, td.ask.ticked { animation: size-tick 320ms ease-out; }
 .window.ladder .titlebar .winbtns { flex-shrink: 0; }
 .window.ladder .chart-btn, .window.ladder .calc-btn { padding: 0 4px;
   margin-left: 0; }
+
+/* WHO put a trade on: the Algo or the trader (from Stat_Arb_W3). */
+.who-tag { display: inline-block; padding: 0 5px; border-radius: 3px;
+  font-size: 10px; font-weight: 700; letter-spacing: 0.04em;
+  line-height: 15px; }
+.who-tag.who-algo { background: #6a3fb5; color: #fff; }
+.who-tag.who-manual { background: #d8d2c4; color: #333;
+  border: 1px solid #a9a090; }
+.monitor .an-who-bar { margin: 4px 0 6px; font-size: 12px; }
+.monitor .an-who-bar select { font: 11px var(--font); }
+.monitor .an-perf .an-val small { font-size: 10px; color: var(--muted); }
+.monitor .an-oc { font-size: 10px; }
+.monitor td.in-position { white-space: nowrap; }
+.monitor .bt-window { margin: 2px 0 4px; }
+.monitor .an-bar input[type="datetime-local"] { font: 11px var(--font); }
+
+/* THE TRADER'S NOTE on a trade: a button in the journal, and its box. */
+.monitor .an-note-cell { max-width: 220px; }
+.an-note-btn { font: 11px var(--font); padding: 0 6px; cursor: pointer;
+  border: 1px dashed #a9a090; background: transparent; color: var(--muted);
+  white-space: nowrap; max-width: 210px; overflow: hidden;
+  text-overflow: ellipsis; }
+.an-note-btn.has { border-style: solid; color: #5b4a12; background: #fff7e0;
+  font-style: italic; }
+.nb-shade { position: fixed; inset: 0; z-index: 9000;
+  background: rgba(0, 0, 0, 0.35); display: flex; align-items: center;
+  justify-content: center; }
+.nb-box { background: #fff; color: #1a1a1a; width: min(560px, 92vw);
+  border: 1px solid #888; box-shadow: 0 6px 24px rgba(0, 0, 0, 0.3);
+  padding: 10px 12px; font: 12px var(--font); }
+.nb-head { display: flex; gap: 8px; align-items: baseline;
+  margin-bottom: 8px; }
+.nb-head span { color: var(--muted); flex: 1; }
+.nb-x { border: 0; background: transparent; font-size: 16px;
+  cursor: pointer; }
+.nb-text { width: 100%; box-sizing: border-box; font: 12px var(--font); }
+.nb-view { white-space: pre-wrap; padding: 6px; background: #fff7e0;
+  border: 1px solid #f0d48a; min-height: 40px; }
+.nb-foot { display: flex; gap: 6px; align-items: center; margin-top: 8px; }
+.nb-count { flex: 1; color: var(--muted); }
+.nb-ask { color: #b42318; font-weight: 600; }

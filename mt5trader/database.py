@@ -289,6 +289,14 @@ CREATE TABLE IF NOT EXISTS analysis_candles (
     PRIMARY KEY (pair_key, timeframe_sec, beta, bucket)
 );
 
+-- THE TRADER'S NOTES on a trade: why it won or lost, in their words.
+-- One per trade, kept by the position's id; never touched by a sync.
+CREATE TABLE IF NOT EXISTS trade_notes (
+    position_id     TEXT PRIMARY KEY,
+    note            TEXT NOT NULL,
+    updated_at      REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS algo_candles (
     pair_key        TEXT NOT NULL,
     timeframe_sec   REAL NOT NULL,
@@ -1101,6 +1109,36 @@ class Store:
             rows = connection.execute(
                 'SELECT pair_key, data FROM signal_arming').fetchall()
         return {row['pair_key']: json.loads(row['data']) for row in rows}
+
+    #: The longest note kept, in characters.
+    NOTE_LIMIT = 2000
+
+    def set_note(self, position_id, note):
+        """The trader's note on a trade; an empty note deletes it.
+        Returns the note as kept."""
+        note = str(note or '').strip()[:self.NOTE_LIMIT]
+        with self._connect() as connection:
+            if note:
+                connection.execute(
+                    'INSERT OR REPLACE INTO trade_notes (position_id, note, '
+                    'updated_at) VALUES (?, ?, ?)',
+                    (str(position_id), note, self.clock()))
+            else:
+                connection.execute('DELETE FROM trade_notes WHERE '
+                                   'position_id = ?', (str(position_id),))
+        return note
+
+    def notes(self, position_ids=None, with_time=False):
+        """{position id: note} - or, `with_time`, {id: (note, saved at)}."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                'SELECT position_id, note, updated_at FROM trade_notes'
+            ).fetchall()
+        out = {r[0]: ((r[1], r[2]) if with_time else r[1]) for r in rows}
+        if position_ids is not None:
+            wanted = {str(p) for p in position_ids}
+            out = {k: v for k, v in out.items() if k in wanted}
+        return out
 
     def events_between(self, kinds, start=None, end=None):
         """Audit-trail rows of these kinds, oldest first."""
