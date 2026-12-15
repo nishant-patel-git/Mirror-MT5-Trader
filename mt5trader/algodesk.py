@@ -128,7 +128,10 @@ def signal_alert(intent, positions, params, now, previous=None):
         return f'{float(value):+.{digits}f}' if signed \
             else f'{float(value):.{digits}f}'
     if intent['action'] == 'ENTER':
-        text = (f"{words} — {side} {params['algo_qty']:g} @ "
+        qty = (algo_module.add_quantity(params) if intent.get('add')
+               else params['algo_qty']) or 0.0
+        text = (f"{'ADD ' if intent.get('add') else ''}{words} — {side} "
+                f"{qty:g} @ "
                 f"{num(intent.get('spread'))} (z {num(intent.get('z'), 2, True)})")
         kind, reason = 'ENTRY', None
     else:
@@ -378,7 +381,8 @@ class AlgoDesk:
         filters['warmup'] = gates['warmup']
         gates['entry_check'] = check
         body = run.signal.evaluate(now, md, stats, positions, gates)
-        if live and run.signal._armed != run.armed_saved:
+        if live and self._arming(run.signal._armed) != \
+                self._arming(run.armed_saved):
             self._save_warmup(pair, run, now)   # the arming, the moment it moves
         body['filters'] = filters
         body['atr'] = self.atr(pair.key, params['atr_period'])
@@ -443,6 +447,11 @@ class AlgoDesk:
             # disarms it as usual if the spread came back too far in the
             # gap. A longer gap, or the Algo switched off, starts unarmed.
             armed = state['armed']
+            # ...and how far each held side has gone, the ADD's
+            # yardstick: a side found flat on the first poll forgets it.
+            extreme = state.get('extreme') or {}
+            run.signal._extreme = {'BUY': extreme.get('BUY'),
+                                   'SELL': extreme.get('SELL')}
             if any(armed.values()):
                 run.signal._armed = dict(armed)
                 run.armed_saved = dict(armed)
@@ -456,12 +465,15 @@ class AlgoDesk:
     def _save_warmup(self, pair, run, now):
         if self.store is None:
             return
-        armed = dict(run.signal._armed)
+        # The arming, and how far each held side has gone (the add's
+        # yardstick) - both carried over a restart.
+        armed = dict(run.signal._armed, extreme=dict(run.signal._extreme))
         # An arming that CHANGED is saved at once - a restart a second
-        # later must find it - the warm-up's seconds every few.
+        # later must find it - the warm-up's seconds (and the furthest
+        # point) every few.
         if run.warmup_saved_at is not None \
                 and now - run.warmup_saved_at < WARMUP_SAVE_SEC \
-                and armed == run.armed_saved:
+                and self._arming(armed) == self._arming(run.armed_saved):
             return
         run.warmup_saved_at = now
         run.armed_saved = armed
@@ -469,6 +481,13 @@ class AlgoDesk:
             self.store.save_warmup(pair.key, run.live_sec, now, armed)
         except Exception as e:               # never let a record stop a poll
             logging.error('could not save the warm-up: %s', e)
+
+    @staticmethod
+    def _arming(saved):
+        """Only the arming of what `_save_warmup` keeps."""
+        saved = saved or {}
+        return {'BUY': bool(saved.get('BUY')),
+                'SELL': bool(saved.get('SELL'))}
 
     def _journal_blocked(self, pair, run, now):
         """A signal that WOULD have entered, held back: into the journal,
@@ -503,8 +522,17 @@ class AlgoDesk:
         """Hand a LIVE intent to the live sink, and keep score."""
         try:
             if intent['action'] == 'ENTER':
-                answer = self.live.enter(pair, intent['side'],
-                                         run.params['algo_qty'])
+                # An ADD goes on at its own size, where it has one - and
+                # through the same door as the trade: MARKET both legs.
+                qty = (algo_module.add_quantity(run.params)
+                       if intent.get('add') else run.params['algo_qty'])
+                if not qty:
+                    answer = {'ok': False,
+                              'reason': 'the add size is not set - give it '
+                                        'an Add qty or an Add margin $, or '
+                                        'size it the same as the trade'}
+                else:
+                    answer = self.live.enter(pair, intent['side'], qty)
             else:
                 answer = self.live.leave(pair, intent['position_id'],
                                          intent.get('reason'))

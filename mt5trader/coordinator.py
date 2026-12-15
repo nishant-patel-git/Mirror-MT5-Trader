@@ -1099,7 +1099,9 @@ class Coordinator:
             return {'ok': False, 'reason': result.reason or 'not filled'}
 
     def algo_exit(self, pair, position_id, reason):
-        """A LIVE Algo exit: close one position, both legs, by TICKET."""
+        """A LIVE Algo exit: close one position, both legs, by TICKET -
+        and, when it is averaged with an add, every fill of the average,
+        each by its own tickets."""
         with self.lock:
             position = self.book.position(position_id)
             if position is None or not position.is_open:
@@ -1127,12 +1129,40 @@ class Coordinator:
                     return {'ok': False, 'held': True,
                             'reason': unconfirmed}
                 md = fresh
-            result = self.executor.close_position(
-                pair, position, md,
-                reason=f'Algo: {algo_module.EXIT_WORDS.get(reason, reason)}')
-            self.remember(position)
-            return {'ok': bool(result.get('ok')),
-                    'reason': result.get('reason') or result.get('error')}
+            words = f'Algo: {algo_module.EXIT_WORDS.get(reason, reason)}'
+            failed = []
+            # The trade and its add are ONE averaged position: whatever
+            # takes one off takes the whole off - the trade first, each
+            # fill by its OWN tickets (hedging accounts: an opposite
+            # order would open a second position). A fill left on alone
+            # would fall back to its own levels, far from the ones the
+            # exit was decided on. The others' own intents on this poll
+            # then find them closed.
+            for each in [position] + self._averaged_with(pair, position):
+                result = self.executor.close_position(pair, each, md,
+                                                      reason=words)
+                self.remember(each)
+                if not result.get('ok'):
+                    failed.append((each, result.get('reason')
+                                   or result.get('error')))
+            if not failed:
+                return {'ok': True, 'reason': None}
+            if len(failed) == 1 and failed[0][0] is position:
+                return {'ok': False, 'reason': failed[0][1]}
+            return {'ok': False, 'reason': '; '.join(
+                f'{each.position_id}: {why or "not closed"}'
+                for each, why in failed)}
+
+    def _averaged_with(self, pair, position):
+        """The OTHER open Algo fills on this position's side - the
+        trade and its add, averaged together (`_average_algo_adds`) - or
+        [] for a position that stands alone. Never a manual position."""
+        if getattr(position, 'source', MANUAL) != ALGO_SOURCE:
+            return []
+        return [p for p in self.book.positions(pair.key)
+                if p.position_id != position.position_id and p.is_open
+                and p.side is position.side
+                and getattr(p, 'source', MANUAL) == ALGO_SOURCE]
 
     def _confirm_take_profit(self, pair, position, md):
         """(fresh market, None) when both legs, read again now, still
@@ -1819,8 +1849,10 @@ class Coordinator:
             if self.algos.mode(pair.key) != algo_module.LIVE:
                 # SIGNALS: the trader's fills on one side are ONE
                 # position to read and to exit - one average, one
-                # target, one stop, one alert. LIVE is never combined:
-                # it holds one trade, and closes the one it opened.
+                # target, one stop, one alert. LIVE is never FOLDED into
+                # one row: it closes each fill by its own tickets. Its
+                # trade and its add share the averaged levels
+                # (`_average_algo_adds`); a manual fill never does.
                 rows = combined.combine(rows, self._closes_working(pair))
             return self.algos.observe(pair, md, rows,
                                       self._algo_gates(pair, md))
@@ -1965,6 +1997,51 @@ class Coordinator:
                          'stop_points': stop,
                          'spread_units': units,
                          **self._leg_marks(position, md)})
+        return self._average_algo_adds(rows)
+
+    @staticmethod
+    def _average_algo_adds(rows):
+        """THE ADD IS AVERAGED: when the Algo holds two or more fills on
+        one side (its trade and its add), every one of them is judged
+        against the COMBINED break-even, take-profit and stop - the
+        weighted average `combined.combine` works out, exact because each
+        fill's P&L is linear in the closing price. So they come off
+        together, at the average's levels - and `algo_exit` closes every
+        fill of the group, each by its own tickets.
+
+        Each fill keeps its own entry and its own row; `averaged` carries
+        the average entry, the total size and how many fills, for the
+        screen. Only the ALGO's fills: a manual position is never
+        averaged into the Algo's trade. (A parked position, when the desk
+        has one, must stay out of the average too.)"""
+        algo_rows = [r for r in rows if r.get('source') == ALGO_SOURCE]
+        for side in ('BUY', 'SELL'):
+            group = [r for r in algo_rows if r.get('side') == side]
+            if len(group) < 2:
+                continue
+            [whole] = combined.combine(group)
+            be, tp, sl = whole['break_even'], whole['tp'], whole['sl']
+            sign = 1.0 if side == 'BUY' else -1.0
+            for row in group:
+                units = row.get('spread_units')
+
+                def worth(level, units=units):
+                    if level is None or be is None or not units:
+                        return None
+                    return round(sign * (level - be) * units, 2)
+                row.update({
+                    'break_even': be, 'tp': tp, 'sl': sl,
+                    'tp_money': worth(tp), 'sl_money': worth(sl),
+                    'stop_points': (None if sl is None or be is None
+                                    else abs(sl - be)),
+                    'averaged': {'entry': whole['entry_spread'],
+                                 'quantity': whole['quantity'],
+                                 'fills': len(group),
+                                 'position_ids': whole['position_ids'],
+                                 'break_even': be,
+                                 'tp_money': whole['tp_money'],
+                                 'sl_money': whole['sl_money'],
+                                 'net_pnl': whole['net_pnl']}})
         return rows
 
     def entry_margin(self, pair, position):
@@ -2372,12 +2449,49 @@ class Coordinator:
         elif md is not None:
             qty = algo_module.params_for(pair)['algo_qty']
             size = (self.executor.size(pair, md, qty) or {}).get('reason')
+        add_size, add_limit = self._add_gates(pair, md)
         return {'health': health, 'cutoff_min': cutoff_min, 'day': day,
                 'cost': self._algo_cost(pair), 'size': size,
+                'add_size': add_size, 'add_limit': add_limit,
                 'session': session, 'levels': self._levels_gate(pair, md),
                 'calm': self._calm_gate(pair),
                 'coint': self._coint_gate(pair),
                 'corr': self._corr_gate(pair)}
+
+    def _add_gates(self, pair, md):
+        """(why the ADD's own size cannot be traded, why the ladder may
+        not hold one more position) - each in words, or None.
+
+        The add clears every gate the Algo's entry clears (`algo.
+        _entry_gate`); these two stand in for the trade's size gate.
+        Its SIZE is judged exactly as the trade's is - by the executor
+        that would send it, or, sized by margin, by whether MT5 has
+        priced it. Its LIMIT is the ladder's `max_positions`, the cap a
+        click obeys: the Algo's first trade never meets it (LIVE starts
+        flat of manual positions), and an add that would hold more than
+        the ladder allows is not sent. Nothing here decides an exit."""
+        params = algo_module.params_for(pair)
+        if not params['add_on']:
+            return None, None
+        size = None
+        if params['add_size_by'] == 'MARGIN' and \
+                getattr(pair, 'algo_add_size_reason', None):
+            size = pair.algo_add_size_reason
+        else:
+            qty = algo_module.add_quantity(params)
+            if qty and md is not None:
+                size = (self.executor.size(pair, md, qty) or {}).get(
+                    'reason')
+        limit = getattr(pair, 'max_positions', None)
+        held = len(self.book.positions(pair.key))
+        working = len([o for o in self.book.orders(pair.key)
+                       if not o.position_id])
+        over = None
+        if limit and held + working + 1 > limit:
+            over = (f'{held} open position{"s" if held != 1 else ""} - '
+                    f'{limit} is the most this ladder may hold (Max '
+                    f'positions)')
+        return size, over
 
     # -- the filters that read the legs' own MT5 history ----------------------
     #
@@ -2608,7 +2722,12 @@ class Coordinator:
         pair.algo_sized_qty = None
         pair.algo_size_reason = None
         pair.algo_size_per_spread = None
-        if params['algo_margin'] <= 0:
+        pair.algo_add_sized_qty = None
+        pair.algo_add_size_reason = None
+        by_margin = params['algo_margin'] > 0
+        add_by_margin = params['add_on'] and \
+            params['add_size_by'] == 'MARGIN'
+        if not (by_margin or add_by_margin):
             return None
         per = []
         for side in ('BUY', 'SELL'):
@@ -2619,6 +2738,14 @@ class Coordinator:
             per.append(float(money))
         per_spread = max(per) if per else None
         pair.algo_size_per_spread = per_spread
+        if add_by_margin:
+            # The ADD by a total margin of its own: the same arithmetic,
+            # into its own size. Not worked out, the add is not sent and
+            # says why (`algo.params_for` reads it as 0).
+            pair.algo_add_sized_qty, pair.algo_add_size_reason = \
+                algo_module.size_by_margin(params['add_margin'], per_spread)
+        if not by_margin:
+            return None
         pair.algo_sized_qty, pair.algo_size_reason = \
             algo_module.size_by_margin(params['algo_margin'], per_spread)
         return pair.algo_sized_qty

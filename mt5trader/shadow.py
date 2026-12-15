@@ -47,7 +47,11 @@ class ShadowAlgo:
     VERSION = 2
 
     def __init__(self, params, state=None, now=None):
-        self.params = algo_module.clean_params(params)
+        # One journal row per trade: the ADD is not journalled (a row is
+        # priced on its own fill, and the live add is averaged with its
+        # trade), so the shadow follows the trade alone.
+        self.params = algo_module.without_adds(
+            algo_module.clean_params(params))
         self.signal = algo_module.AlgoSignal(self.params)
         self.day = {'date': None, 'trades': 0, 'losses_row': 0, 'pnl': 0.0}
         self.live_sec = 0.0
@@ -82,7 +86,7 @@ class ShadowAlgo:
 
     def retune(self, params):
         """New settings are the same Algo read differently, as live."""
-        cleaned = algo_module.clean_params(params)
+        cleaned = algo_module.without_adds(algo_module.clean_params(params))
         if cleaned != self.params:
             self.params = cleaned
             self.signal.params = cleaned

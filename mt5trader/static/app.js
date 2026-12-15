@@ -2384,6 +2384,12 @@
     ['.ls-az-progress', 'progress_bar', 'check'],
     ['.ls-az-qty', 'algo_qty', 'number'],
     ['.ls-az-margin', 'algo_margin', 'number'],
+    ['.ls-az-add-on', 'add_on', 'check'],
+    ['.ls-az-add-sigma', 'add_sigma', 'number'],
+    ['.ls-az-max-adds', 'max_adds', 'number'],
+    ['.ls-az-add-size-by', 'add_size_by', 'text'],
+    ['.ls-az-add-qty', 'add_qty', 'number'],
+    ['.ls-az-add-margin', 'add_margin', 'number'],
     ['.ls-az-maxtrades', 'max_trades_day', 'number'],
     ['.ls-az-loss', 'daily_loss_limit', 'number'],
     ['.ls-az-losses', 'max_losses_row', 'number'],
@@ -3346,12 +3352,18 @@
     if (state === 'IN_POSITION') {
       var held = block.positions || [];
       var first = held[0] || {};
+      var add = block.add || {};
+      var avg = first.averaged || null;
       return 'in ' + positionWords(first, digits) +
-        (held.length > 1 ? ' (+' + (held.length - 1) + ' more)' : '') +
-        ' — TP ' + levelWords(first.tp, first.tp_money, digits) + ' · SL ' +
+        (held.length > 1 ? ' (+' + (held.length - 1) +
+          (avg ? ' add' : ' more') + ')' : '') +
+        ' — TP ' + levelWords(first.tp, avg ? avg.tp_money : first.tp_money,
+                              digits) + ' · SL ' +
         (first.sl === null || first.sl === undefined
           ? (((block.params || {}).stop_loss_on) ? '—' : 'off')
-          : levelWords(first.sl, first.sl_money, digits));
+          : levelWords(first.sl, avg ? avg.sl_money : first.sl_money,
+                       digits)) +
+        addWords(add, block.params || {}, digits);
     }
     if (state === 'BLOCKED') { return 'held: ' + (block.blocked || ''); }
     if (state === 'CONFIRMING') {
@@ -3361,6 +3373,72 @@
     }
     if (state === 'STARTING') { return 'starting…'; }
     return 'watching';
+  }
+
+  function addSizeWords(params) {
+    /* "17.25 " - the spreads an add would go on at, from its own size or
+     * the trade's; "(size not set) " when it has one of its own that is
+     * not set (or its margin is not priced yet). */
+    var qty = (params.add_size_by || 'SAME') === 'SAME' ? params.algo_qty
+      : params.add_qty;
+    if (qty === undefined || qty === null) { return ''; }
+    return qty > 0 ? fmt(qty, 2) + ' ' : '(size not set) ';
+  }
+
+  function addWords(add, params, digits) {
+    /* Where the ADD would go on: the line the spread must have GONE past
+     * (the furthest so far beside it), then the re-entry - or, once past
+     * it, what the add is waiting on. Nothing while adding is off. */
+    if (!add || add.beyond === null || add.beyond === undefined) {
+      return '';
+    }
+    var past = add.side === 'SELL' ? '\u2265 ' : '\u2264 ';
+    return ' · add ' + addSizeWords(params) +
+      (add.reached
+        ? 'on re-entry (went ' + fmt(add.extreme, digits) + ', past ' +
+          fmt(add.beyond, digits) + ')'
+        : 'once past ' + past + fmt(add.beyond, digits) +
+          (add.extreme === null || add.extreme === undefined ? ''
+            : ' (furthest ' + fmt(add.extreme, digits) + ')') +
+          ', then on re-entry');
+  }
+
+  function meanExitWords(pos, mean, params, digits) {
+    /* BACK TO MEAN, where it is on: the mean as a fourth level, and
+     * which of the exits it is. The Algo takes it when the CLOSING price
+     * reaches the mean at or past break-even - so a mean short of the TP
+     * is where the trade comes off first, and a mean not yet past
+     * break-even is not an exit at all (the trade holds for TP or SL). */
+    if (!params.reversion_on) { return ''; }
+    if (mean === null || mean === undefined) { return ' \u00b7 Mean ' + DASH; }
+    var sign = pos.side === 'SELL' ? -1 : 1;
+    var be = pos.break_even, tp = pos.tp;
+    var note;
+    if (be !== null && be !== undefined && sign * (mean - be) < 0) {
+      note = 'not past BE: holds for TP / SL';
+    } else if (tp !== null && tp !== undefined && sign * (mean - tp) >= 0) {
+      note = 'past TP: TP first';
+    } else {
+      note = 'exits here first';
+    }
+    return ' \u00b7 <b>Mean ' + fmt(mean, digits) + '</b> <small>(' + note +
+      ')</small>';
+  }
+
+  function addsHtml(adds, digits) {
+    /* The ADDS, under the trade: where each went on, its size and what
+     * it is worth now. Averaged with the trade, its levels are the
+     * shared ones above, so only its fill is said here. */
+    return adds.map(function (p, i) {
+      return kv('Add ' + (i + 1), 'in @ ' + fmt(p.entry_spread, digits) +
+        ' \u00b7 ' + fmt(p.quantity, 2) + ' \u00b7 net ' +
+        '<span class="' + (p.net_pnl === null || p.net_pnl === undefined
+          ? '' : (p.net_pnl >= 0 ? 'up' : 'down')) + '">' +
+        moneyOr(p.net_pnl) + '</span>' +
+        (p.averaged ? ' \u00b7 averaged: shares the levels above' : ''),
+        '', 'an ADD: its own fill and its own tickets; averaged with the ' +
+        'trade, it comes off with it at the levels above');
+    }).join('');
   }
 
   function levelWords(level, worth, digits) {
@@ -3911,9 +3989,12 @@
     }
     var held = block.positions || [];
     var first = held[0] || null;
+    // The trade and its ADD (LIVE holds them as separate fills): each
+    // size, "SHORT 1.00 + 1.00".
     var position = first
       ? (first.side === 'BUY' ? 'LONG' : 'SHORT') + ' ' +
-        fmt(first.quantity, 2) : 'FLAT';
+        held.map(function (p) { return fmt(p.quantity, 2); }).join(' + ')
+      : 'FLAT';
     var html = '<div class="aw-head">Signal &amp; Position</div>' +
       '<div class="aw-tiles">' + tile('SELL') + tile('BUY') +
       '<div class="aw-pos ' + (first ? (first.side === 'BUY' ? 'long' : 'short')
@@ -3972,12 +4053,25 @@
             (first.combined ? ' <small>(oldest)</small>' : '')) +
         kv('Size', fmt(first.quantity, 2) + ' spread(s)') +
         '</div>' +
+        // AVERAGED with an add: one break-even, target and stop for the
+        // whole, and what each is worth to the whole.
+        (first.averaged ? kv('Average', fmt(first.averaged.entry, digits) +
+           ' \u00b7 ' + fmt(first.averaged.quantity, 2) + ' spread(s) in ' +
+           first.averaged.fills + ' fills \u00b7 net ' +
+           moneyOr(first.averaged.net_pnl), '',
+           'the trade and its add, averaged: they share one break-even, ' +
+           'target and stop, and come off together - each fill by its own ' +
+           'tickets') : '') +
         kv('Levels', 'BE ' + fmt(first.break_even, digits) + ' · TP ' +
            (first.tp === null || first.tp === undefined ? DASH
-             : levelWords(first.tp, first.tp_money, digits)) + ' · SL ' +
+             : levelWords(first.tp, first.averaged
+                 ? first.averaged.tp_money : first.tp_money, digits)) +
+           ' · SL ' +
            (first.sl === null || first.sl === undefined
              ? (params.stop_loss_on ? DASH : 'off')
-             : levelWords(first.sl, first.sl_money, digits)) +
+             : levelWords(first.sl, first.averaged
+                 ? first.averaged.sl_money : first.sl_money, digits)) +
+           meanExitWords(first, block.mean, params, digits) +
            (first.stop_mode === 'ATR' || first.target_mode === 'ATR'
              ? ' <small>(ATR ' + fmt(first.entry_atr, digits) + ' at entry: ' +
                (first.target_mode === 'ATR' ? 'TP ' + (first.atr_target_mult || params.atr_target_mult) + '\u00d7' : 'TP %') +
@@ -3994,6 +4088,7 @@
         (first.stop_held ? kv('Stop held', escapeHtml(first.stop_held),
            'down', 'a stop is not taken on a shut market\u2019s frozen quote, '
            + 'nor before the fresh quotes Stop confirm asks for', true) : '') +
+        addsHtml(held.slice(1), digits) +
         fillsHtml(key, first, digits) + coverageHtml(first) +
         (params.progress_bar === false ? '' : progressHtml(first, digits));
     }
@@ -8806,6 +8901,8 @@
     tidyWindows: tidyWindows, tileWindows: tileWindows, sound: sound,
     moneyToSpreads: moneyToSpreads, qtyUnit: qtyUnit,
     sizingPane: sizingPane, sizingRow: sizingRow,
+    meanExitWords: meanExitWords, addSizeWords: addSizeWords,
+    addWords: addWords,
     sizingMarket: sizingMarket, sizingSheetHtml: sizingSheetHtml,
     showFairWindow: showFairWindow, setAlgo: setAlgo,
     toastOutcome: toastOutcome,

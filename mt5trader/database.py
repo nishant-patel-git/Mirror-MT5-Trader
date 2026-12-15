@@ -823,9 +823,10 @@ class Store:
         return None if saved is None else (saved['live_sec'], saved['at'])
 
     def warmup_state(self, pair_key):
-        """{'live_sec', 'at', 'armed'} last saved for this ladder, or
-        None. `armed`: {'SELL': bool, 'BUY': bool}, all False when the
-        row was saved before arming was kept."""
+        """{'live_sec', 'at', 'armed', 'extreme'} last saved for this
+        ladder, or None. `armed`: {'SELL': bool, 'BUY': bool}, all False
+        when the row was saved before arming was kept; `extreme`: the
+        furthest price each held side reached, None where not kept."""
         with self._connect() as connection:
             row = connection.execute(
                 'SELECT live_sec, at, armed FROM algo_warmup '
@@ -838,9 +839,22 @@ class Store:
             armed = {}
         if not isinstance(armed, dict):
             armed = {}
+        # How far each held side has gone - the ADD's yardstick - is kept
+        # beside the arming. None where it was not measured.
+        extreme = armed.get('extreme')
+        if not isinstance(extreme, dict):
+            extreme = {}
+
+        def number(value):
+            try:
+                return None if value is None else float(value)
+            except (TypeError, ValueError):
+                return None
         return {'live_sec': row['live_sec'], 'at': row['at'],
                 'armed': {'SELL': bool(armed.get('SELL')),
-                          'BUY': bool(armed.get('BUY'))}}
+                          'BUY': bool(armed.get('BUY'))},
+                'extreme': {'SELL': number(extreme.get('SELL')),
+                            'BUY': number(extreme.get('BUY'))}}
 
     def clear_warmup(self, pair_key):
         with self._connect() as connection:

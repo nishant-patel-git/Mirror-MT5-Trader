@@ -47,9 +47,16 @@ arithmetic:
   fill: the closing side reaching break-even after every cost plus the
   take-profit (% of margin) — the same TP the Exit panel shows — or
   falling to the STOP LOSS, break-even minus `stop_loss_pct` of margin
-  (on by default). Three more, each OFF unless the ladder turns it on:
-  a z-stop, a z mean reversion taken only in profit, and a time stop in
-  candles.
+  (on by default). Three more: a z-stop (off), a z mean reversion
+  taken only in profit (ON for a NEW ladder - see `reversion_on`) and a
+  time stop in candles (off).
+- *the add* (off until a ladder turns it on): while the Algo holds a
+  trade, ONE more on the same side - on the normal re-entry signal,
+  with every entry gate, once the spread has gone `add_sigma` sigma
+  past the entry, and only at a price no worse than that entry. In LIVE
+  the trade and its add are judged as ONE averaged position (one
+  break-even, target and stop - `Coordinator._average_algo_adds`), and
+  each fill is still closed by its own tickets.
 
 The switch is per ladder, held in memory, and OFF after every restart:
 an algo nobody turned on today is an algo nobody is watching.
@@ -303,13 +310,67 @@ DEFAULT_PARAMS = {
     #: than the floor (noise) or slower than the ceiling. 0 = that end off.
     'half_life_min_min': 0.0,
     'half_life_max_min': 0.0,
-    # The three optional exits — every one OFF until a ladder asks.
+    # The optional exits. BACK TO MEAN is ON for a NEW ladder: a mean
+    # that comes before the TP is where the reversion this desk trades
+    # has finished, and a spread that touched it and turned gave the
+    # profit back (ETH vs BTC, 23 Nov, on the desk this is ported from).
+    # Taken only at or past break-even. A ladder saved before this was
+    # the default keeps the OFF it had: `config.PairConfig` pins it, so
+    # an upgrade never changes the exits of a ladder somebody set up.
+    # The z-stop and the time stop stay OFF until a ladder asks.
     'stop_z_on': False,
     'stop_z': 4.0,
-    'reversion_on': False,
+    'reversion_on': True,
     'time_stop_on': False,
     'time_stop_candles': 20,
+    # -- the ADD ------------------------------------------------------------
+    #: One more trade on the SAME side while the first is still on: the
+    #: spread ran on past the entry, armed again and came back inside
+    #: the band. Taken on the normal re-entry signal - the reversion,
+    #: never the breakout - with every entry gate, and only once the
+    #: spread has GONE `add_sigma` sigma past the entry it adds to (the
+    #: furthest bid while short, offer while long), at a price no worse
+    #: than that entry, so it only ever improves the average. In LIVE the
+    #: trade and its add are ONE averaged position: one break-even,
+    #: target and stop, and they come off together, each fill by its own
+    #: tickets. At most `max_adds` of them.
+    #: OFF by default (the desk it is ported from has it on): it is a
+    #: second automatic order into a trade that is going against you, on
+    #: a real-money account. A ladder asks for it.
+    'add_on': False,
+    'add_sigma': 2.0,
+    'max_adds': 1,
+    #: The ADD's own size: SAME as the trade (whatever sizes it - Algo
+    #: qty, or Algo margin $), a QTY of its own (`add_qty`, spreads), or
+    #: a total MARGIN of its own (`add_margin` $, both legs, as MT5
+    #: prices it - worked out into spreads on every poll exactly as Algo
+    #: margin $ is, see `params_for`).
+    'add_size_by': 'SAME',
+    'add_qty': 0.0,
+    'add_margin': 0.0,
 }
+
+#: How the add is sized.
+ADD_SIZE_BY = ('SAME', 'QTY', 'MARGIN')
+
+
+def add_quantity(params):
+    """The spreads ONE add goes on at, or None when its own size is
+    not set (a Qty of 0, or a margin that could not be worked out or
+    buys less than the smallest size). `params` as `params_for` gives
+    them: with MARGIN, `add_qty` is already the worked-out size."""
+    if params.get('add_size_by', 'SAME') == 'SAME':
+        return params['algo_qty']
+    qty = params.get('add_qty') or 0.0
+    return qty if qty > 0 else None
+
+
+def without_adds(params):
+    """The settings with the add switched off - for the signal journal
+    and the backtest, which follow one trade at a time."""
+    out = dict(params)
+    out['add_on'] = False
+    return out
 
 #: The exit settings a SIDE can have its own value of. Blank (None) is
 #: the ladder's own value - which, for `tp_pct`, is the ladder's TP % of
@@ -349,10 +410,12 @@ def for_side(params, side):
 
 _BOOLS = ('stop_z_on', 'reversion_on', 'time_stop_on', 'stop_loss_on',
           'progress_bar', 'edge_on', 'regime_on', 'prob_on', 'reentry_on',
-          'trend_on', 'calm_on', 'coint_on', 'corr_on', 'stop_shut_hold')
+          'trend_on', 'calm_on', 'coint_on', 'corr_on', 'stop_shut_hold',
+          'add_on')
 _INTS = ('timeframe_min', 'length', 'confirm_ticks', 'time_stop_candles',
          'max_trades_day', 'max_losses_row', 'regime_min_crossings',
-         'atr_period', 'corr_recent_days', 'stop_confirm_quotes')
+         'atr_period', 'corr_recent_days', 'stop_confirm_quotes',
+         'max_adds')
 
 #: How a stop or a target is sized.
 LEVEL_MODES = ('MARGIN', 'ATR', 'VOL')
@@ -382,6 +445,11 @@ def clean_params(raw):
             if key == 'direction':
                 chosen = str(value).strip().upper()
                 if chosen in DIRECTIONS:
+                    out[key] = chosen
+                continue
+            if key == 'add_size_by':
+                chosen = str(value).strip().upper()
+                if chosen in ADD_SIZE_BY:
                     out[key] = chosen
                 continue
             if key in ('stop_mode', 'target_mode') or \
@@ -439,6 +507,13 @@ def clean_params(raw):
     if out['algo_margin'] < 0:
         out['algo_margin'] = 0.0
     out['atr_period'] = max(2, out['atr_period'])
+    out['max_adds'] = max(0, out['max_adds'])
+    if out['add_sigma'] <= 0:
+        out['add_sigma'] = DEFAULT_PARAMS['add_sigma']
+    if out['add_qty'] < 0:
+        out['add_qty'] = 0.0
+    if out['add_margin'] < 0:
+        out['add_margin'] = 0.0
     for key in ('atr_stop_mult', 'atr_target_mult', 'vol_stop_mult',
                 'vol_target_mult'):
         if out[key] <= 0:
@@ -467,6 +542,11 @@ def check_params(raw):
             if str(value).strip().upper() not in DIRECTIONS:
                 problems.append(f'direction {value!r} — choose BOTH, '
                                 f'H_TO_L or L_TO_H')
+            continue
+        if key == 'add_size_by':
+            if str(value).strip().upper() not in ADD_SIZE_BY:
+                problems.append(f'add size by {value!r} — choose SAME, QTY '
+                                f'or MARGIN')
             continue
         if key in ('stop_mode', 'target_mode') or \
                 _side_base(key) in ('stop_mode', 'target_mode'):
@@ -519,6 +599,8 @@ def check_params(raw):
             problems.append('correlation drop must be between 0 and 2')
         elif key == 'corr_recent_days' and not 5 <= number <= 60:
             problems.append('correlation recent days must be 5 to 60')
+        elif key == 'add_sigma' and number <= 0:
+            problems.append('add distance must be above 0 sigma')
         elif key == 'atr_period' and number < 2:
             problems.append('ATR period must be 2 candles or more')
         elif _side_base(key) is not None and number <= 0:
@@ -602,6 +684,11 @@ def params_for(pair):
         sized = getattr(pair, 'algo_sized_qty', None)
         if sized:
             params['algo_qty'] = sized
+    if params['add_size_by'] == 'MARGIN':
+        # The ADD by a total margin of its own: the same arithmetic, the
+        # same poll (`Coordinator._size_algo`). Not worked out, it is 0 -
+        # an add with no size is not sent, and the add says why.
+        params['add_qty'] = getattr(pair, 'algo_add_sized_qty', None) or 0.0
     return params
 
 class AlgoSignal:
@@ -629,6 +716,11 @@ class AlgoSignal:
         #: Quote-confirmed stops: position id -> the fresh quotes in a
         #: row its stop has been breached on.
         self._breaches = {}
+        #: The ADD's yardstick: how far the spread has gone past the
+        #: entry while a side is held - the HIGHEST bid while short, the
+        #: LOWEST offer while long (the price an add would trade at).
+        #: None while that side is flat.
+        self._extreme = {'BUY': None, 'SELL': None}
 
     def evaluate(self, now, md, stats, positions=(), gates=None):
         """What the Algo says, and what it decided on this call.
@@ -686,6 +778,10 @@ class AlgoSignal:
         current = {pos['position_id'] for pos in positions}
         if self._known - current:
             self._start_cooldown(now)
+        if current - self._known:
+            # A new fill on: the signal that opened it is spent. The next
+            # one - an ADD - is its own signal, said and sent once.
+            self._entry_live = None
         self._known = current
         for gone in set(self._exits_live) - current:
             del self._exits_live[gone]
@@ -703,6 +799,7 @@ class AlgoSignal:
         trusted = bool(md) and not gates.get('health') and \
             not md.get('jump_reason')
         self._count(body, fresh, trusted)
+        self._track_extreme(md, positions, trusted)
 
         for pos in positions:
             body['positions'].append(self._judge_exit(now, md, pos, body,
@@ -712,14 +809,107 @@ class AlgoSignal:
             body['cooldown_sec'] = self._cooldown_until - now
 
         if positions:
-            body['state'] = 'IN_POSITION'
-            self._entry_live = None
             if any(row['exit'] for row in body['positions']):
                 body['state'] = 'EXIT'
+                self._entry_live = None
+                return body
+            add = self._add_room(positions, body)
+            body['add'] = add
+            if add.get('side') is None:
+                body['state'] = 'IN_POSITION'
+                self._entry_live = None
+                return body
+            # THE ADD: the normal entry, on this side only, with every
+            # gate the entry has, held back until the spread has gone far
+            # enough past the trade it adds to.
+            self._judge_entry(body, md, gates, only=add['side'], add=add)
+            if body['state'] != 'SIGNAL':
+                # Still a ladder IN a position: what the add waits on is
+                # said beside it, not instead of it.
+                add['waiting'] = body.pop('blocked', None) or (
+                    'confirming' if body['state'] == 'CONFIRMING'
+                    else None)
+                body.pop('blocked_side', None)
+                body.pop('blocked_z', None)
+                body['state'] = 'IN_POSITION'
             return body
 
         self._judge_entry(body, md, gates)
         return body
+
+    # -- the add ------------------------------------------------------------
+
+    @staticmethod
+    def _fills(positions):
+        """Each fill held: a row the desk read as ONE position
+        (`combined.combine`, Signals) is its fills."""
+        out = []
+        for pos in positions:
+            fills = pos.get('fills')
+            if pos.get('combined') and fills:
+                out.extend(dict(f, side=pos.get('side')) for f in fills)
+            else:
+                out.append(pos)
+        return out
+
+    def _track_extreme(self, md, positions, trusted):
+        """The furthest the spread has gone past the entry on each held
+        side, on trusted prices only (a glitch is not a move)."""
+        held = {pos.get('side') for pos in positions}
+        for side, key, further in (('BUY', 'long_spread', min),
+                                   ('SELL', 'short_spread', max)):
+            if side not in held:
+                self._extreme[side] = None
+                continue
+            price = (md or {}).get(key)
+            if price is None or not trusted:
+                continue
+            seen = self._extreme[side]
+            self._extreme[side] = (float(price) if seen is None
+                                   else further(seen, float(price)))
+
+    def _add_room(self, positions, body):
+        """May the Algo ADD to what it holds, and where: {'side', 'count',
+        'beyond' (the line the spread must have gone past), 'extreme'
+        (how far it has gone), 'reached', 'entry' (the price an add may
+        not be worse than)} - or {'why': ...}.
+
+        Only on the side every open position is on; only while fewer
+        than 1 + `max_adds` fills are open; only `add_sigma` sigma past
+        the furthest entry (above it for a short, below it for a long)."""
+        p = self.params
+        if not p['add_on'] or p['max_adds'] < 1:
+            return {'why': 'adding is off'}
+        fills = self._fills(positions)
+        sides = {pos.get('side') for pos in fills}
+        if len(sides) != 1:
+            return {'why': 'positions on both sides'}
+        side = sides.pop()
+        if side not in DIRECTIONS.get(p['direction'], DIRECTIONS['BOTH']):
+            return {'why': 'this side does not enter here'}
+        adds = len(fills) - 1
+        if adds >= p['max_adds']:
+            return {'why': f'{adds} add(s) on - the most', 'count': adds}
+        entries = [float(pos['entry_spread']) for pos in fills
+                   if pos.get('entry_spread') is not None]
+        sigma = body.get('sigma')
+        if len(entries) != len(fills) or not entries or not sigma:
+            # Unmeasured is not zero: no line is drawn from nothing.
+            return {'why': 'no entry or sigma to measure from',
+                    'count': adds}
+        sign = 1.0 if side == 'SELL' else -1.0
+        furthest = max(entries) if side == 'SELL' else min(entries)
+        line = furthest + sign * p['add_sigma'] * float(sigma)
+        # HOW FAR IT WENT, not where it is now: the add follows a spread
+        # that ran add_sigma past the entry and is coming back - and the
+        # come-back is near the entry band by its nature, so judging the
+        # re-entry price itself against the line would never add.
+        extreme = self._extreme.get(side)
+        reached = extreme is not None and (extreme >= line if side == 'SELL'
+                                           else extreme <= line)
+        return {'side': side, 'count': adds, 'beyond': line,
+                'extreme': extreme, 'reached': reached, 'entry': furthest,
+                'qty': add_quantity(p)}
 
     # -- entry ------------------------------------------------------------
 
@@ -782,18 +972,24 @@ class AlgoSignal:
                 self._streak[side] += 1
         body['streak'] = dict(self._streak)
 
-    def _judge_entry(self, body, md, gates):
+    def _judge_entry(self, body, md, gates, only=None, add=None):
+        """`only`: the one side that may enter (an ADD); `add`: the
+        add's room (`_add_room`), whose line it must have gone past."""
         p = self.params
         side = None
         allowed = DIRECTIONS.get(p['direction'], DIRECTIONS['BOTH'])
         for candidate in ('SELL', 'BUY'):
+            if only is not None and candidate != only:
+                continue
             if candidate not in allowed:
                 # This ladder only enters the other way. The stretch is
                 # still shown; it is just not an entry here.
                 continue
             if self._streak[candidate] >= p['confirm_ticks']:
                 side = candidate
-        blocked = self._entry_gate(body, md, gates, side)
+        blocked = self._entry_gate(body, md, gates, side, add=add)
+        if not blocked and side is not None and add is not None:
+            blocked = self._add_gate(md, side, add)
         if side is None:
             self._entry_live = None
             if blocked:
@@ -828,15 +1024,51 @@ class AlgoSignal:
                 'mean': body['mean'], 'sigma': body['sigma'],
                 'upper': body['upper'], 'lower': body['lower'],
                 'entry_z': p['entry_z']})
+            if add is not None:
+                body['intents'][-1]['add'] = True
 
-    def _entry_gate(self, body, md, gates, side):
-        """Why an entry is held back now, in words, or None."""
+    def _add_gate(self, md, side, add):
+        """Why an ADD that has every entry gate clear is still held, in
+        words, or None: the spread has not GONE far enough yet, or the
+        re-entry price is worse than the entry it adds to."""
+        p = self.params
+        price = md.get('short_spread' if side == 'SELL' else 'long_spread')
+        line, entry = add['beyond'], add['entry']
+        if not add.get('reached'):
+            past = '\u2265' if side == 'SELL' else '\u2264'
+            went = add.get('extreme')
+            return (f'add: the spread has not gone {p["add_sigma"]:g} '
+                    f'sigma past the entry yet (needs {past} {line:.4f}'
+                    + (f', furthest {went:.4f}' if went is not None
+                       else '') + ')')
+        if price is None:
+            return 'add: no price to add at'
+        if price < entry if side == 'SELL' else price > entry:
+            # An add only ever IMPROVES the average: never a worse price
+            # than the trade it adds to.
+            return (f'add: {price:.4f} is a worse price than the entry '
+                    f'{entry:.4f}')
+        return None
+
+    def _entry_gate(self, body, md, gates, side, add=None):
+        """Why an entry is held back now, in words, or None. An ADD
+        (`add`) clears every gate an entry clears, with its own size and
+        the ladder's position limit in place of the trade's size."""
         p = self.params
         if not md:
             return 'no price on one leg'
         if gates.get('health'):
             return gates['health']
-        if gates.get('size'):
+        if add is not None:
+            if add.get('qty') is None:
+                return ('add: its own size is not set - give it an Add qty '
+                        'or an Add margin $, or size it the same as the '
+                        'trade')
+            if gates.get('add_size'):
+                return 'add size: ' + gates['add_size']
+            if gates.get('add_limit'):
+                return 'add: ' + gates['add_limit']
+        elif gates.get('size'):
             # The Algo qty cannot be traded at all: say so all the time,
             # not only at the moment an order would have been refused.
             return 'Algo qty: ' + gates['size']

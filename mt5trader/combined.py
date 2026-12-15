@@ -7,8 +7,12 @@ position, one average entry, one break-even, one take-profit and one
 stop. This turns the per-position rows the Algo prices into that.
 
 Display and signals only. Nothing here places, sizes or closes an
-order, and the LIVE Algo never sees a combined row: it holds one trade
-at a time, and its closes go by the position it opened.
+order, and the LIVE Algo never sees a combined (folded) row: its closes
+go by the positions it opened. When it holds a trade AND its add, it
+borrows this arithmetic to give both fills one averaged break-even,
+target and stop (`Coordinator._average_algo_adds`) - each fill keeps its
+own row and is closed by its own tickets. A manual position is never
+averaged into the Algo's trade.
 
 THE ARITHMETIC IS EXACT, NOT AN APPROXIMATION. Each fill's net P&L at a
 closing price L is sign x (L - its break-even) x its money per point,
