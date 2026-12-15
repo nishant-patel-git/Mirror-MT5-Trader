@@ -62,6 +62,18 @@ def _side_levels(p, closes, width, base):
     return target, stop, None
 
 
+
+def _edge_at(z, stats, filters, p):
+    """`shadow.ShadowAlgo`'s edge reading, on a candle: what the move
+    back is worth against its costs, and what the filter requires."""
+    sigma = stats.get('sigma') if stats.get('ready') else None
+    if z is None or sigma is None:
+        return None
+    cost = ((filters or {}).get('cost') or {}).get('total')
+    return algofilters.edge(z, sigma, (filters or {}).get('k'),
+                            p['algo_qty'], cost, p['edge_capture_frac'],
+                            p['edge_multiple'])
+
 def run(rows, params, width, cost_in, levels, offset_sec=None,
         cutoff=(16, 55)):
     """Replay `rows` [(bucket, mid close), ...] through the Algo.
@@ -82,6 +94,32 @@ def run(rows, params, width, cost_in, levels, offset_sec=None,
     """
     p = algo_module.clean_params(params)
     p['confirm_ticks'] = 1                 # one candle is one look
+    # The calm filter, the cointegration gate and the correlation break
+    # read the LEGS' own MT5 history, and a replay of spread candles has
+    # none: each is replayed off, and said so.
+    skipped = [caveat for key, caveat in (('calm_on', CALM_CAVEAT),
+                                          ('coint_on', COINT_CAVEAT),
+                                          ('corr_on', CORR_CAVEAT))
+               if p[key]]
+    p['calm_on'] = p['coint_on'] = p['corr_on'] = False
+    # The ADD is not replayed: the replay follows one trade at a time,
+    # priced on its own fill, and the live add is averaged with its
+    # trade. Said, not silent.
+    if p['add_on']:
+        skipped.append(ADD_CAVEAT)
+    p = algo_module.without_adds(p)
+    # VOL levels come priced in `levels['by_side']` from TODAY's daily
+    # sigma (the coordinator prices them), and are said to.
+    if any('VOL' in (s['stop_mode'], s['target_mode'])
+           for s in (algo_module.for_side(p, 'SELL'),
+                     algo_module.for_side(p, 'BUY'))):
+        skipped.append(VOL_CAVEAT)
+    # One look per candle is one quote: a stop fires at the candle that
+    # breaches it. A replayed candle is a traded bar, never a shut
+    # market's frozen quote, so the shut-market hold has nothing to do.
+    if p['stop_confirm_quotes'] > 1:
+        skipped.append(STOP_CONFIRM_CAVEAT)
+    p['stop_confirm_quotes'] = 1
     signal = algo_module.AlgoSignal(p)
     tf = p['timeframe_min'] * 60.0
     rows = sorted((float(b), float(c)) for b, c in rows or ()
@@ -126,7 +164,7 @@ def run(rows, params, width, cost_in, levels, offset_sec=None,
                 None if not k else
                 sign * (closing - pos['entry_spread']) * k * qty
                 - commission)))
-        _, check = judge_filters(p, md, stats, closes, cost_in)
+        filters, check = judge_filters(p, md, stats, closes, cost_in)
         # The stop and target THIS entry would get - from the ATR on the
         # candles CLOSED before this one, as live - and the same guard:
         # none until the ATR is measured, none with a stop inside the
@@ -166,7 +204,12 @@ def run(rows, params, width, cost_in, levels, offset_sec=None,
                        else be + sign * trade_target,
                        'sl': None if trade_stop is None
                        else be - sign * trade_stop,
-                       'entry_z': intent.get('z')}
+                       'entry_z': intent.get('z'),
+                       # The edge filter's reading at this entry,
+                       # priced exactly as the live journal prices it,
+                       # switched on or not.
+                       'edge': _edge_at(intent.get('z'), stats, filters,
+                                        p)}
                 open_[pid] = pos
                 day['trades'] += 1
             elif intent['position_id'] in open_:
@@ -182,16 +225,43 @@ def run(rows, params, width, cost_in, levels, offset_sec=None,
                 trades.append({
                     'side': pos['side'], 'opened_at': pos['opened_at'],
                     'entry': pos['entry_spread'], 'entry_z': pos['entry_z'],
+                    'edge': pos.get('edge'),
                     'closed_at': now, 'exit': exit_at,
                     'reason': intent.get('reason'), 'pnl': pnl})
     for pos in open_.values():
         trades.append({'side': pos['side'], 'opened_at': pos['opened_at'],
                        'entry': pos['entry_spread'],
-                       'entry_z': pos['entry_z'], 'closed_at': None,
+                       'entry_z': pos['entry_z'], 'edge': pos.get('edge'),
+                       'closed_at': None,
                        'exit': None, 'reason': 'still open', 'pnl': None})
     return {'trades': trades, 'held': held,
             'summary': summarise(trades, rows, tf),
-            'caveats': CAVEATS}
+            'caveats': CAVEATS + skipped}
+
+
+ADD_CAVEAT = ('the add is not replayed: one trade at a time, each '
+              'priced on its own fill - the live Algo\'s add, averaged '
+              'with its trade, is not in these numbers')
+
+CALM_CAVEAT = ('the calm filter is not replayed: it reads the two legs\' '
+               'prices, and the replay has only the spread - entries it '
+               'would have held back are taken here')
+
+COINT_CAVEAT = ('the cointegration gate is not replayed: it reads both '
+                'legs\' 15-minute history, and the replay has only the '
+                'spread - entries it would have held back are taken here')
+
+VOL_CAVEAT = ('VOL stops and targets use TODAY\'s daily sigma of the spread '
+              'on every replayed entry - live, each trade freezes the sigma '
+              'of its own day')
+
+STOP_CONFIRM_CAVEAT = ('quote-confirmed stops are not replayed: a candle is '
+                       'one look, so a stop fires at the first candle that '
+                       'breaches it')
+
+CORR_CAVEAT = ('the correlation-break pause is not replayed: it reads '
+               'the two legs\' daily closes, and the replay has only the '
+               'spread - entries it would have paused are taken here')
 
 
 CAVEATS = [
@@ -206,6 +276,43 @@ CAVEATS = [
 def _reason_kind(reason):
     """A held-back reason without its changing numbers, for counting."""
     return re.sub(r'[-+]?\d[\d.,:]*', '#', reason or '?').strip()
+
+
+def excursions(trades, rows, k=None, quantity=1.0):
+    """Each trade's MAE and MFE: the furthest the spread went AGAINST it
+    and FOR it between its entry and its exit, in spread points and
+    (with `k`, the one spread-to-money multiplier) in money - on the
+    candle closes the replay sees, so a move inside a candle is not
+    counted. Adds 'mae_points', 'mfe_points', 'mae', 'mfe', 'mae_min',
+    'mfe_min' and 'duration_sec' to each trade; returns them. Money is
+    None where `k` is not known - unmeasured, not zero."""
+    closes = sorted((float(b), float(c)) for b, c in rows or ()
+                    if c is not None)
+    for t in trades:
+        start = t.get('opened_at')
+        end = t.get('closed_at')
+        if start is None or t.get('entry') is None:
+            continue
+        stop = end if end is not None else (closes[-1][0] if closes
+                                            else start)
+        sign = 1.0 if t['side'] == 'BUY' else -1.0
+        path = [(b, sign * (c - t['entry'])) for b, c in closes
+                if start <= b <= stop]
+        if t.get('exit') is not None:
+            path.append((stop, sign * (t['exit'] - t['entry'])))
+        if not path:
+            path = [(start, 0.0)]
+        best = max(path, key=lambda p: p[1])
+        worst = min(path, key=lambda p: p[1])
+        t['mfe_points'] = max(0.0, best[1])
+        t['mae_points'] = min(0.0, worst[1])
+        t['mfe_min'] = round((best[0] - start) / 60.0, 1)
+        t['mae_min'] = round((worst[0] - start) / 60.0, 1)
+        money = None if not k else float(k) * float(quantity or 1.0)
+        t['mfe'] = None if money is None else t['mfe_points'] * money
+        t['mae'] = None if money is None else t['mae_points'] * money
+        t['duration_sec'] = None if end is None else end - start
+    return trades
 
 
 def summarise(trades, rows, tf):

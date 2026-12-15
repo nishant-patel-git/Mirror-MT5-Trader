@@ -32,9 +32,14 @@ import subprocess
 import sys
 import time
 
-from mt5trader.config import TraderConfig, endpoint_clash, login_clash, \
-    terminal_clash
+from mt5trader.config import TraderConfig, engine_hold_reasons
 from mt5trader.ipc import parse_endpoint
+
+#: The exit code for "the launcher fell over while running": the one
+#: code START-TRADING.bat starts the desk again on. Anything else (a
+#: refusal, a Ctrl+C) leaves it stopped. A restart is a fresh start:
+#: every ladder's LIVE is OFF again, as after any restart.
+CRASHED = 75
 
 #: How long a child gets to finish its own shutdown before it is killed.
 #: The coordinator's sweep is two round trips per account, so this is
@@ -127,14 +132,13 @@ def check_config(path):
         TraderConfig.from_raw(raw, path)
     except Exception as e:
         return [f'{path} could not be loaded: {type(e).__name__}: {e}']
+    # The clashes, and a MetaTrader 5 that is not where an account
+    # says: the same list the web screen reads to say why the engine
+    # is waiting (`config.engine_hold_reasons`).
+    problems.extend(engine_hold_reasons(raw))
     for name, account in (raw.get('accounts') or {}).items():
         account = account or {}
         endpoint = (account.get('endpoint') or '').strip()
-        for clash in (endpoint_clash(raw, name, endpoint),
-                      login_clash(raw, name, account.get('login')),
-                      terminal_clash(raw, name, account.get('terminal_path'))):
-            if clash:
-                problems.append(f"account '{name}': {clash}")
         if endpoint:
             try:
                 parse_endpoint(endpoint)
@@ -436,6 +440,18 @@ def main():
         engine.stop('the launcher was stopped')
         if web is not None:
             web.stop()
+    except Exception as e:
+        # The launcher itself fell over while the desk was up. Its
+        # children are stopped cleanly (the coordinator sweeps its
+        # pendings and writes the book through), and CRASHED tells
+        # START-TRADING.bat to bring the whole desk back - a refusal
+        # (port in use, exit 1) or a Ctrl+C (0) never loops.
+        logging.exception('the launcher stopped unexpectedly')
+        print(f'[launcher] stopped unexpectedly: {type(e).__name__}: {e}')
+        engine.stop('the launcher stopped unexpectedly')
+        if web is not None:
+            web.stop()
+        return CRASHED
 
 
 class Engine:

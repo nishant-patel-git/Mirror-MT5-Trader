@@ -194,6 +194,93 @@ def spread_bars(bars_a, bars_b, beta, timeframe_sec, offset_a, offset_b,
             for bucket in sorted(set(a) & set(b))]
 
 
+def spread_ohlc(bars_a, bars_b, beta, sub_sec, candle_sec, offset_a,
+                offset_b, anchor=0.0):
+    """MT5 bars for the two legs, as SPREAD candles with an open, a high,
+    a low and a close.
+
+    A spread's high is not leg B's high less beta times leg A's: the two
+    highs are seldom the same minute. So the candle is built from FINER
+    bars, each matched across the two legs exactly as `spread_bars`
+    matches them - a 15-minute candle from fifteen 1-minute spreads -
+    and its open, high, low and close are those spreads'. The candle
+    still forming is kept: it is the right-hand end of a chart.
+
+    [] when either leg's clock is unmeasured (see `spread_bars`).
+    """
+    fine = spread_bars(bars_a, bars_b, beta, sub_sec, offset_a, offset_b,
+                       anchor=anchor)
+    opens, volumes = {}, {}
+    if offset_a is not None and offset_b is not None:
+        beta_f = float(beta or 1.0)
+
+        def by_bucket(bars, offset, read):
+            out = {}
+            for bar in bars or ():
+                value = read(bar)
+                if value is None or bar.get('time') is None:
+                    continue
+                utc = float(bar['time']) - float(offset)
+                key = bucket_of(utc, sub_sec, anchor)
+                out[key] = out.get(key, 0.0) + value
+            return out
+
+        def mid_open(bar):
+            # Bid-priced like the close, so moved to a mid the same way.
+            if bar.get('open') is None:
+                return None
+            return float(bar['open']) + (float(bar.get('spread') or 0.0)
+                                         * float(bar.get('point') or 0.0)
+                                         / 2.0)
+
+        def ticks(bar):
+            value = bar.get('tick_volume')
+            return None if value is None else float(value)
+
+        # Where both legs' bars carry an OPEN, the spread at the START of
+        # each finer bar is a price too. Without it a candle opened at its
+        # first finer bar's CLOSE - a minute (or fifteen) late - and its
+        # wicks missed every open.
+        open_a = by_bucket(bars_a, offset_a, mid_open)
+        open_b = by_bucket(bars_b, offset_b, mid_open)
+        opens = {k: open_b[k] - beta_f * open_a[k]
+                 for k in set(open_a) & set(open_b)}
+        # VOLUME, for the chart's volume profile: MT5's TICK volume of
+        # both legs in each finer bar, added. A spread has no volume of
+        # its own, and a CFD's real_volume is usually 0, so this is
+        # ACTIVITY - how many price changes the two legs had there - not
+        # contracts and not money. Only where both legs carry it; each
+        # candle keeps its finer bars as [spread, ticks] in `f`, so a
+        # profile puts the activity at the price it happened at.
+        vol_a = by_bucket(bars_a, offset_a, ticks)
+        vol_b = by_bucket(bars_b, offset_b, ticks)
+        volumes = {k: vol_a[k] + vol_b[k] for k in set(vol_a) & set(vol_b)}
+    candles = []
+    for bucket, close in fine:
+        start = bucket_of(bucket, candle_sec, anchor)
+        opened = opens.get(bucket)
+        volume = volumes.get(bucket)
+        if candles and candles[-1]['t'] == start:
+            candle = candles[-1]
+            for price in (opened, close):
+                if price is not None:
+                    candle['h'] = max(candle['h'], price)
+                    candle['l'] = min(candle['l'], price)
+            candle['c'] = close
+            if volume is not None:
+                candle['v'] = candle.get('v', 0.0) + volume
+                candle.setdefault('f', []).append([close, volume])
+        else:
+            first = close if opened is None else opened
+            candle = {'t': start, 'o': first, 'h': max(first, close),
+                      'l': min(first, close), 'c': close}
+            if volume is not None:
+                candle['v'] = volume
+                candle['f'] = [[close, volume]]
+            candles.append(candle)
+    return candles
+
+
 def round_offset(offset, step=900.0):
     """A broker's offset to the nearest quarter hour.
 

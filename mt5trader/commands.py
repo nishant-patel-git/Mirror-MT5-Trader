@@ -20,10 +20,12 @@ the process that was running when it was written, and never again.
 import json
 import logging
 import os
+import threading
 import time
 import uuid
 
 from . import atomicfile
+from .config import _clean_max_positions
 from .models import OrderType, OvernightMode, TimeInForce
 
 
@@ -84,6 +86,12 @@ class CommandRunner:
         self.seen = set()
         self.primed = False
         self.results = {}
+        #: Two threads drain: the engine's command thread, and the poll
+        #: loop (so a click still runs in a single-threaded run). A
+        #: command is CLAIMED under this lock, so the two can never both
+        #: run it, and results are written one writer at a time.
+        self._claim = threading.Lock()
+        self._publishing = threading.Lock()
 
     def prime(self):
         """Everything already written happened in a previous life."""
@@ -104,9 +112,10 @@ class CommandRunner:
                                'would replay the whole command history')
         done = []
         for command in self.log.read_all():
-            if command['id'] in self.seen:
-                continue
-            self.seen.add(command['id'])
+            with self._claim:
+                if command['id'] in self.seen:
+                    continue
+                self.seen.add(command['id'])
             result = self.execute(command)
             self.results[command['id']] = result
             done.append(result)
@@ -134,12 +143,22 @@ class CommandRunner:
     def publish(self):
         """Results, through a tmp file and `os.replace` like everything
         else the web process reads while we write it."""
-        tmp = self.results_path + '.tmp'
-        with open(tmp, 'w', encoding='utf-8') as f:
-            # Bounded: this is a UI convenience, not the audit trail.
-            recent = dict(list(self.results.items())[-200:])
-            json.dump(recent, f, default=str)
-        atomicfile.replace(tmp, self.results_path)
+        # One writer at a time, through its OWN tmp file: two threads
+        # sharing one tmp name on Windows lost an answer (the second
+        # rename found nothing, or the open was refused), and the screen
+        # waited for a result that was never on disk.
+        with self._publishing:
+            tmp = (f'{self.results_path}.{os.getpid()}.'
+                   f'{threading.get_ident()}.tmp')
+            with open(tmp, 'w', encoding='utf-8') as f:
+                # Bounded: this is a UI convenience, not the audit trail.
+                recent = dict(list(self.results.items())[-200:])
+                json.dump(recent, f, default=str)
+            if not atomicfile.replace(tmp, self.results_path):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
 
     # -- the commands themselves --------------------------------------------
 
@@ -172,6 +191,8 @@ class CommandRunner:
         #: withheld. Blank = the desk-wide MAX_QUOTE_AGE_SEC.
         'max_quote_age_sec': (
             lambda v: float(v) if v not in (None, '') else None),
+        #: The most positions this ladder may hold; blank = 2, 0 = off.
+        'max_positions': lambda v: _clean_max_positions(v),
         #: Which ALGO this ladder runs — one at a time, NONE by
         #: default. It measures and says what it would do; it does not
         #: trade, and a click on the ladder is unaffected either way.
@@ -194,7 +215,9 @@ class CommandRunner:
     def _do_click(self, payload):
         return self.coordinator.click(payload['pair'], payload['side'],
                                       float(payload['level']),
-                                      payload.get('quantity'))
+                                      payload.get('quantity'),
+                                      rest_only=bool(payload.get(
+                                          'rest_only')))
 
     def _do_refresh_feed(self, payload):
         return self.coordinator.refresh_feed(payload['pair'])
@@ -290,9 +313,13 @@ class CommandRunner:
         'CLICK_CONVENTION': lambda v: (
             'TOUCH' if str(v).strip().upper() == 'TOUCH' else 'TT'),
         'MARKET_PROTECTION_TICKS': float,
+        #: Display only: how close to expiry a leg turns red.
+        'EXPIRY_WARN_DAYS': lambda v: (None if v in (None, '')
+                                       else max(0.0, float(v))),
         'CLICK_AWAY_RESTS': lambda v: bool(v),
         'REFUSE_SHARED_ACCOUNT': lambda v: bool(v),
         'TP_TARGET_PCT_OF_MARGIN': lambda v: max(0.0, float(v)),
+        'CAPITAL_MANAGED': lambda v: max(0.0, float(v or 0.0)),
         'RECENTRE_SEC': lambda v: max(0.0, min(300.0, float(v))),
         'REPEG_DEAD_BAND_TICKS': float,
         'MAX_QUOTE_AGE_SEC': float,
@@ -338,7 +365,25 @@ class CommandRunner:
     def _do_algo_backtest(self, payload):
         """Replay history through one ladder's Algo. Sends nothing."""
         return self.coordinator.algo_backtest(payload['pair'],
-                                              payload.get('days', 5))
+                                              payload.get('days', 5),
+                                              start=payload.get('start'),
+                                              end=payload.get('end'))
+
+    def _do_chart_history(self, payload):
+        """One ladder's spread as 15m, 1h or 4h candles from MT5's bars,
+        for the chart window. Reads only."""
+        return self.coordinator.chart_history(
+            payload['pair'], payload.get('timeframe_min', 15))
+
+    def _do_backfill_signals(self, payload):
+        """DERIVE the last N days of signals from MT5's own bars.
+
+        A reading, and it says so: the rows it writes are stamped
+        REPLAY. It sends nothing — `backtest.run` cannot reach an
+        order, and this only writes down what it answers.
+        """
+        return self.coordinator.backfill_signals(
+            payload.get('pair') or None, payload.get('days'))
 
     def _do_reset_excursions(self, payload):
         """Zero the Analysis tab's z-score excursion counters."""

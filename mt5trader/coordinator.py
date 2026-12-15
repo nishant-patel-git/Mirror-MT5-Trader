@@ -18,20 +18,26 @@ import logging
 import os
 import threading
 import time
+from types import SimpleNamespace
 from datetime import datetime
 
-from . import algo as algo_module, analysis, atomicfile, carry, costs, \
-    config as config_module, depth as depth_book, fairvalue, hedgeratio, \
-    sizing, takeprofit
+from . import algo as algo_module, algofilters, analysis, atomicfile, \
+    combined, \
+    backtest, bands, carry, costs, config as config_module, \
+    depth as depth_book, fairvalue, hedgeratio, signals, sizing, \
+    takeprofit
 from . import book as book_module
+from . import algodesk as algodesk_module
 from .algodesk import AlgoDesk
 from .algoexec import LiveSink
 from .book import Book
+from .chart import SpreadTape, chart_path
 from .database import Store
 from .executor import PairExecutor, mark_position
 from .models import (ALGO_SOURCE, MAGIC_NUMBER, MANUAL, LegFill, OrderType,
                      SpreadPosition, SpreadSide)
 from .quoter import Quoter, quoting_leg
+from .shadow import ShadowAlgo
 from .reconcile import Reconciler
 from .session import (PairSession, SessionClock, day_orders,
                       overnight_action)
@@ -48,6 +54,50 @@ HOT_SETTINGS = (
 )
 
 
+
+def priced(tick):
+    """Does this tick carry a price? MT5 answers 0.0 for a side it has
+    no price for - right after a re-subscribe, before the terminal has
+    heard from the server, it is 0.0/0.0. That is NO price, not a price
+    of zero: put into the spread it read as a thousand-sigma stretch.
+    Unmeasured is not zero, so the leg is dark until a real one comes."""
+    try:
+        return float(tick.get('bid') or 0) != 0.0 and \
+            float(tick.get('ask') or 0) != 0.0
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+def backtest_window(start, end, now, offset_sec):
+    """(from, to) epoch seconds for a backtest window given as
+    'YYYY-MM-DDTHH:MM' on the BROKER's clock - the clock MT5's own charts
+    are drawn on - with `offset_sec` the broker's measured offset from
+    UTC. A blank end is now. Refused in words, never guessed: a window
+    with no start, one that is not a date and time, one that ends before
+    it starts, and one asked for while the broker's clock is unmeasured.
+    """
+    import datetime as _dt
+    if not start:
+        raise ValueError('the window needs a start (broker time)')
+    if offset_sec is None:
+        raise ValueError('the broker\'s clock is not measured yet, so a '
+                         'window on it cannot be placed - try the last N '
+                         'days, or again in a moment')
+
+    def read(text, what):
+        try:
+            moment = _dt.datetime.fromisoformat(str(text).strip())
+        except ValueError:
+            raise ValueError(f'the window {what} {text!r} is not a date and '
+                             f'time (YYYY-MM-DD HH:MM, broker time)')
+        moment = moment.replace(tzinfo=_dt.timezone.utc)
+        return moment.timestamp() - float(offset_sec)
+    begin = read(start, 'start')
+    finish = read(end, 'end') if end else float(now)
+    if finish <= begin:
+        raise ValueError('the window ends before it starts')
+    return begin, finish
+
+
 class Coordinator:
     def __init__(self, config, legs, status_path='status.json',
                  clock=time.time, sleep=time.sleep,
@@ -60,6 +110,9 @@ class Coordinator:
         self.leg_factory = leg_factory
         self._last_leg_try = None
         self.status_path = status_path
+        #: Each ladder's spread and the Algo's z, for the chart window.
+        self.tape = SpreadTape()
+        self.chart_path = chart_path(status_path)
         self.clock = clock
         self.sleep = sleep
         self.book = Book()
@@ -99,6 +152,47 @@ class Coordinator:
         self._shadow_saved = {}
         self._excursions = {}
         self._excursions_saved = {}
+        #: The ANALYSIS band, one per ladder: the same candles and the
+        #: same arithmetic the Algo's band uses, kept whether its Algo
+        #: is on, off, dry or live.
+        #:
+        #: It exists because the z track used to be fed from the Algo's
+        #: own body, and `_work_algo` returns None for a ladder whose
+        #: Algo is off — which is EVERY ladder after every restart,
+        #: since LIVE is off at every start. So the tab that is meant
+        #: to tell a trader whether the Algo is worth switching on
+        #: recorded nothing until they had switched it on.
+        #:
+        #: It measures and it is read by the Analysis tab. It cannot
+        #: reach an order: `_track` is the only caller, and nothing in
+        #: it returns a signal (`tests/test_algo.py` fails the build if
+        #: anything but `algoexec` sends).
+        self._bands = {}
+        #: (filter, pair key) -> {'at', 'key', 'reading'}: the last read
+        #: of the filters that read the legs' own MT5 history - calm,
+        #: cointegration, correlation (`_history_gate`) - and the reads
+        #: running now.
+        self._history_gates = {}
+        self._history_busy = set()
+        #: pair key -> True while its legs' correlation is broken, so a
+        #: pause and a resume are each announced once.
+        self._corr_state = {}
+        #: The zone last RECORDED per (ladder, timeframe), read back
+        #: from the database at first use so a restart does not record
+        #: the zone the spread is already sitting in.
+        self._zone_last = None
+        #: Live signals per ladder, and where each ladder's arming had
+        #: got to. Both reopened from the database at first use: a
+        #: forward watch that is lost on a restart never settles, and
+        #: arming that is lost re-arms on a spread that has not moved.
+        self._signals = None
+        self._arming = {}
+        #: Each ladder's SHADOW ALGO (`shadow.ShadowAlgo`) - the Algo's
+        #: own code, run without an executor, whose decisions are the
+        #: signal journal - and the stretch each side is in.
+        self._shadow_algos = {}
+        self._episodes = {}
+        self._shadow_algo_saved = {}
         #: What recovery found at startup, and what it could not claim.
         self.recovery = {'recovered': 0, 'unclaimed': [], 'complete': False}
         self._last_journal = None
@@ -183,10 +277,20 @@ class Coordinator:
         position look like an orphan. Sixty seconds later the reconciler
         would close them — the machinery working correctly on a book
         that lied to it.
+
+        Once per engine: `run()` calls it, and so may whoever built the
+        engine first (the end-to-end harness does). A second pass would
+        recover the book on top of itself and overwrite the report that
+        was already read.
         """
+        if getattr(self, '_has_started', False):
+            return self._started
+        self._started_clock = self.clock()
         swept = self.sweep_pendings('startup')
         self.resolve_symbols()
         self.recover()
+        self._started = swept
+        self._has_started = True
         return swept
 
     def recover(self):
@@ -579,6 +683,10 @@ class Coordinator:
                 self._auto_refresh(key, md)
             md['jump_reason'] = jumped
             md['guard_reason'] = stale or jumped
+            # Is this ladder's market SHUT - its own hours say so AND a
+            # leg's quote has stopped moving? Said, never decided here:
+            # the Algo holds a STOP on such a quote (`stop_shut_hold`).
+            md['session_closed'] = self._shut_market(pair, md)
             # The badge the ladder shows continuously, so a trader can
             # see what they are clicking into (spec §8).
             md['feed_badge'] = _badge(md, stale, jumped)
@@ -610,7 +718,7 @@ class Coordinator:
             if leg is None or not symbol:
                 continue
             tick = leg.tick(symbol)
-            if tick:
+            if tick and priced(tick):
                 ticks[(account, symbol)] = tick
         return ticks
 
@@ -648,11 +756,16 @@ class Coordinator:
             if hasattr(self.jumps, 'forget'):
                 self.jumps.forget(pair_key)
         alive = [name for name, tick in got.items() if tick]
+
+        def price(value):
+            # 106.3482, not 106.34819999999999: no float noise in a
+            # message a person reads.
+            return value if value is None else float(f'{value:.10g}')
         return {'ok': bool(alive),
                 'reason': ('re-subscribed ' +
                            ', '.join(f"leg {name} "
-                                     f"{(got[name] or {}).get('bid')}"
-                                     f"/{(got[name] or {}).get('ask')}"
+                                     f"{price((got[name] or {}).get('bid'))}"
+                                     f"/{price((got[name] or {}).get('ask'))}"
                                      for name in ('A', 'B') if got.get(name))
                            if alive else
                            'neither leg answered — check the terminals'),
@@ -672,7 +785,7 @@ class Coordinator:
         """
         return (self.margin_detail(pair) or {}).get('money')
 
-    def margin_detail(self, pair):
+    def margin_detail(self, pair, side=None):
         """What one spread ties up, WITH where the figure came from.
 
         The terminals price it themselves (`order_calc_margin`), which
@@ -686,23 +799,31 @@ class Coordinator:
         No leverage either, and there is NO suggestion: a target on a
         base nobody set is worse than no target.
         """
+        # IN THE TRADE'S OWN DIRECTION: a BUY spread buys B and sells A,
+        # a SELL spread the reverse. Each leg is priced on the side it
+        # is actually on - a sell at the bid, a buy at the ask. No side
+        # given is a BUY spread, as before.
+        side = 'SELL' if getattr(side, 'value', side) == 'SELL' else 'BUY'
         ttl = float(self.config.get('MARGIN_TTL_SEC', 60.0))
         now = self.clock()
-        cached = self._margin_cache.get(pair.key)
+        key = (pair.key, side)
+        cached = self._margin_cache.get(key)
         if cached and now - cached[0] < ttl:
             return cached[1]
-        detail = self._price_margin(pair)
-        self._margin_cache[pair.key] = (now, detail)
+        detail = self._price_margin(pair, side)
+        self._margin_cache[key] = (now, detail)
         return detail
 
-    def _price_margin(self, pair):
+    def _price_margin(self, pair, spread_side='BUY'):
         total = 0.0
         source = 'terminal'
+        leg_a_side = 'SELL' if spread_side == 'BUY' else 'BUY'
+        leg_b_side = 'BUY' if spread_side == 'BUY' else 'SELL'
         for meta, account, symbol, lots, side in (
                 (pair.meta_a, pair.account_a, pair.symbol_a,
-                 pair.clip_lots_a, 'SELL'),
+                 pair.clip_lots_a, leg_a_side),
                 (pair.meta_b, pair.account_b, pair.symbol_b,
-                 pair.clip_lots_b, 'BUY')):
+                 pair.clip_lots_b, leg_b_side)):
             leg = self.legs.get(account)
             if leg is None or not symbol or not lots:
                 total = None
@@ -739,6 +860,52 @@ class Coordinator:
         if not leverage or not price or not contract:
             return None
         return float(lots) * float(contract) * float(price) / float(leverage)
+
+    def leg_expiry(self, pair):
+        """Each leg's expiry and the days left to it, for the Algo window.
+
+        The date in force: the one typed in the ladder's carry settings,
+        or the contract's own from MT5 (`expiration_time`). A spot CFD
+        has none, and shows nothing. Days are counted on the BROKER's
+        calendar and go NEGATIVE once it is past - an expired contract
+        says EXPIRED, it does not read as "0 days, fine".
+
+        Display only: inside EXPIRY_WARN_DAYS the window turns red and
+        says what to do, because a broker switches an expiring contract
+        to close-only before its date (FxPro, #UKOil_F27: 10044 on every
+        Algo entry). Nothing is decided or withheld from it here.
+        """
+        warn = self.config.get('EXPIRY_WARN_DAYS')
+        try:
+            warn = None if warn is None else float(warn)
+        except (TypeError, ValueError):
+            warn = None
+        now = self.session_clock.broker_now() or datetime.now()
+        today = now.date() if isinstance(now, datetime) else now
+        out = {'warn_days': warn}
+        soonest = None
+        for leg in ('a', 'b'):
+            typed = pair.expiry_a if leg == 'a' else pair.expiry
+            when = fairvalue.parse_expiry(pair.effective_expiry(leg))
+            symbol = pair.symbol_a if leg == 'a' else pair.symbol_b
+            if when is None:
+                out[leg] = {'date': None, 'days_left': None,
+                            'source': None, 'symbol': symbol}
+                continue
+            left = (when - today).days
+            out[leg] = {'date': when.isoformat(), 'days_left': left,
+                        'source': 'typed' if typed else 'MT5',
+                        'symbol': symbol}
+            if warn is not None and left <= warn \
+                    and (soonest is None or left < soonest[1]):
+                soonest = (leg, left, symbol)
+        out['warning'] = None if soonest is None else (
+            f'leg {soonest[0].upper()} {soonest[2]} '
+            + ('has EXPIRED' if soonest[1] < 0
+               else 'expires today' if soonest[1] == 0
+               else f'expires in {soonest[1]} day'
+                    + ('' if soonest[1] == 1 else 's')))
+        return out
 
     def fair_spread(self, pair, md):
         """What the CARRY says this basis should be, both directions.
@@ -855,8 +1022,10 @@ class Coordinator:
         `confirmed` every time. The other two choices are the Fair
         Spread window, which IS the pair's saved setting.
 
-        Algo or Manual, never both: LIVE is refused on a ladder with a
-        MANUAL position or a working order. Leaving LIVE while the Algo
+        A manual trade may sit beside a LIVE Algo: LIVE is allowed with
+        manual positions or working orders on the ladder, and adopts
+        neither - it manages only the ALGO-tagged positions it adopts
+        here and the ones it opens. Leaving LIVE while the Algo
         holds a position needs `off_action` — 'close' it now, or hand it
         to 'manual' — because a position nobody manages is the worst of
         the three.
@@ -879,13 +1048,10 @@ class Coordinator:
                 if not handed.get('ok'):
                     return dict(handed, pair=pair_key, algo=None)
             if chosen == algo_module.ALGO:
-                if mode == algo_module.LIVE:
-                    refusal = self._live_refusal(pair)
-                    if refusal:
-                        answer = {'ok': False, 'pair': pair_key,
-                                  'reason': refusal}
-                        self._record_switch(pair_key, chosen, mode, answer)
-                        return dict(answer, algo=None)
+                # Only what is TAGGED ALGO is adopted. A manual position,
+                # a working order, and a position whose owner is not
+                # known (an untagged or unreadable row reads MANUAL) stay
+                # the trader's: the Algo never manages them.
                 adopt = [p.position_id for p in self.book.positions(pair_key)
                          if getattr(p, 'source', MANUAL) == ALGO_SOURCE]
                 answer = self.algos.turn_on(pair, mode, confirmed,
@@ -907,22 +1073,6 @@ class Coordinator:
                              ok=answer.get('ok'), reason=answer.get('reason'))
         except Exception as e:
             logging.error('could not record the Algo switch: %s', e)
-
-    def _live_refusal(self, pair):
-        """Why this ladder cannot go LIVE, in words, or None."""
-        manual = [p for p in self.book.positions(pair.key)
-                  if getattr(p, 'source', MANUAL) != ALGO_SOURCE]
-        if manual:
-            net = sum(p.quantity if p.side is SpreadSide.BUY else -p.quantity
-                      for p in manual)
-            return (f'{pair.key} has {len(manual)} manual position(s) open '
-                    f'({net:+g} spreads) — Algo or Manual, never both. Close '
-                    f'them first.')
-        working = self.book.orders(pair.key)
-        if working:
-            return (f'{pair.key} has {len(working)} working order(s) — '
-                    f'cancel them before the Algo trades this ladder.')
-        return None
 
     def _hand_back(self, pair, off_action):
         """The Algo is leaving LIVE: what happens to what it holds."""
@@ -978,7 +1128,9 @@ class Coordinator:
             return {'ok': False, 'reason': result.reason or 'not filled'}
 
     def algo_exit(self, pair, position_id, reason):
-        """A LIVE Algo exit: close one position, both legs, by TICKET."""
+        """A LIVE Algo exit: close one position, both legs, by TICKET -
+        and, when it is averaged with an add, every fill of the average,
+        each by its own tickets."""
         with self.lock:
             position = self.book.position(position_id)
             if position is None or not position.is_open:
@@ -1006,12 +1158,40 @@ class Coordinator:
                     return {'ok': False, 'held': True,
                             'reason': unconfirmed}
                 md = fresh
-            result = self.executor.close_position(
-                pair, position, md,
-                reason=f'Algo: {algo_module.EXIT_WORDS.get(reason, reason)}')
-            self.remember(position)
-            return {'ok': bool(result.get('ok')),
-                    'reason': result.get('reason') or result.get('error')}
+            words = f'Algo: {algo_module.EXIT_WORDS.get(reason, reason)}'
+            failed = []
+            # The trade and its add are ONE averaged position: whatever
+            # takes one off takes the whole off - the trade first, each
+            # fill by its OWN tickets (hedging accounts: an opposite
+            # order would open a second position). A fill left on alone
+            # would fall back to its own levels, far from the ones the
+            # exit was decided on. The others' own intents on this poll
+            # then find them closed.
+            for each in [position] + self._averaged_with(pair, position):
+                result = self.executor.close_position(pair, each, md,
+                                                      reason=words)
+                self.remember(each)
+                if not result.get('ok'):
+                    failed.append((each, result.get('reason')
+                                   or result.get('error')))
+            if not failed:
+                return {'ok': True, 'reason': None}
+            if len(failed) == 1 and failed[0][0] is position:
+                return {'ok': False, 'reason': failed[0][1]}
+            return {'ok': False, 'reason': '; '.join(
+                f'{each.position_id}: {why or "not closed"}'
+                for each, why in failed)}
+
+    def _averaged_with(self, pair, position):
+        """The OTHER open Algo fills on this position's side - the
+        trade and its add, averaged together (`_average_algo_adds`) - or
+        [] for a position that stands alone. Never a manual position."""
+        if getattr(position, 'source', MANUAL) != ALGO_SOURCE:
+            return []
+        return [p for p in self.book.positions(pair.key)
+                if p.position_id != position.position_id and p.is_open
+                and p.side is position.side
+                and getattr(p, 'source', MANUAL) == ALGO_SOURCE]
 
     def _confirm_take_profit(self, pair, position, md):
         """(fresh market, None) when both legs, read again now, still
@@ -1062,16 +1242,31 @@ class Coordinator:
             settings = pair.exit_settings(self.config.settings)
             self._track_positions(pair, md, settings, now)
             self._track_shadows(pair, md, now)
-            self._track_excursions(pair, md, body, now)
+            # ONE band reading per pass, shared by the counters and the
+            # zone track, so the two can never disagree about what z
+            # was. The Algo's own numbers when its Algo is on; the
+            # analysis band's when it is off.
+            reading = self._band_reading(pair, md, body, now)
+            self._track_excursions(pair, md, reading, now)
+            self._track_signals(pair, md, body, reading, settings, now)
         except Exception as e:
             logging.exception('[ANALYSIS %s] skipped this pass: %s',
                               pair.key, e)
 
     def _track_positions(self, pair, md, settings, now):
         open_ids = set()
+        # The levels every open position is being JUDGED against on
+        # this pass, kept ON the position. Computed here rather than
+        # taken from the Algo's body because the body is None for a
+        # ladder whose Algo is off - and a trade closed by hand still
+        # has to be able to say what its stop was.
+        levels = self._level_marks(pair, md)
         for position in self.book.positions(pair.key):
             open_ids.add(position.position_id)
             _gross, net, _closing = mark_position(position, md, settings)
+            mark = levels.get(position.position_id)
+            if mark:
+                position.exit_levels = mark
             if analysis.observe_extremes(position, net, now):
                 last = self._extremes_saved.get(position.position_id)
                 if last is None or now - last >= self.ANALYSIS_SAVE_SEC:
@@ -1086,6 +1281,39 @@ class Coordinator:
                 continue
             self.remember(position)          # its final extremes
             self._arm_shadow(pair, position, settings, now)
+
+    #: The fields of an Algo position row that are kept ON the position
+    #: as its exit levels. Only the numbers the Analysis tab words an
+    #: exit from - not the whole row, which carries this poll's mark and
+    #: would be rewritten on disk every ten seconds for no reason.
+    LEVEL_MARKS = ('break_even', 'tp', 'sl', 'tp_money', 'sl_money',
+                   'stop_mode', 'target_mode', 'atr_stop_mult',
+                   'atr_target_mult', 'tp_pct', 'stop_loss_pct',
+                   'entry_margin', 'entry_atr', 'stop_points',
+                   'spread_units', 'entry_sigma', 'vol_stop_mult',
+                   'vol_target_mult')
+
+    def _level_marks(self, pair, md):
+        """{position_id: the levels it is judged against}, or {}.
+
+        Never raises and never decides anything: a ladder that cannot
+        be priced simply keeps the levels it last had, which are the
+        ones its exit was decided on.
+        """
+        if md is None:
+            return {}
+        try:
+            rows = self._algo_positions(pair, md)
+        except Exception as e:
+            logging.debug('[ANALYSIS %s] no exit levels this pass: %s',
+                          pair.key, e)
+            return {}
+        marks = {}
+        for row in rows:
+            mark = {name: row.get(name) for name in self.LEVEL_MARKS}
+            if any(value is not None for value in mark.values()):
+                marks[row['position_id']] = mark
+        return marks
 
     def _arm_shadow(self, pair, position, settings, now):
         fees = costs.mark_fees(
@@ -1151,16 +1379,83 @@ class Coordinator:
             tracker = self._excursions[key] = analysis.ZExcursions(saved, now)
         return tracker
 
-    def _track_excursions(self, pair, md, body, now):
-        """z on the Algo's OWN band — so only while its Algo is on."""
-        if not body or not md or md.get('mid_spread') is None \
-                or md.get('jump_reason'):
-            return
-        mean, sigma = body.get('mean'), body.get('sigma')
+    def _band(self, pair):
+        """This ladder's ANALYSIS band: the Algo's candles and the Algo's
+        arithmetic, kept whether or not its Algo is on.
+
+        Seeded from the saved candles — the same table the Algo fills,
+        keyed the same way — so after a restart it measures at once
+        instead of waiting `length` candles for a band it already had.
+        A new timeframe, length or beta is a different series and starts
+        again, exactly as the Algo's does.
+        """
+        signature = AlgoDesk._signature(pair)
+        held = self._bands.get(pair.key)
+        if held is not None and held[0] == signature:
+            return held[1]
+        params = algo_module.params_for(pair)
+        anchor = bands.round_offset(self._offset_of(pair.account_a)) or 0.0
+        candles = bands.SpreadCandles(params['timeframe_min'] * 60.0,
+                                      params['length'], anchor)
+        if self.store is not None:
+            try:
+                candles.seed(self.store.analysis_candles(
+                    pair.key, params['timeframe_min'] * 60.0,
+                    pair.hedge_ratio or 1.0,
+                    limit=params['length'] * bands.KEEP_MULTIPLE))
+            except Exception as e:
+                logging.error('[ANALYSIS %s] saved candles unreadable: %s',
+                              pair.key, e)
+        self._bands[pair.key] = (signature, candles)
+        return candles
+
+    def _band_reading(self, pair, md, body, now):
+        """One z for this pass, and where it came from.
+
+        The Algo's own mean and sigma when its Algo is on, so the tab
+        and the desk can never quote different numbers for the same
+        moment; the analysis band's when it is off — which is every
+        ladder after every restart, LIVE being off at every start.
+
+        None when there is nothing to measure: no price, a print the
+        jump guard is holding back (one bad close moves sigma for N
+        candles), or a band that is not full yet.
+        """
+        if not md or md.get('mid_spread') is None or md.get('jump_reason'):
+            return None
+        candles = self._band(pair)
+        closed = candles.observe(now, md['mid_spread'])
+        if closed is not None and self.store is not None:
+            try:
+                # ITS OWN TABLE, never `algo_candles` — see
+                # `Store.save_analysis_candles`. A reading must not be
+                # able to change what the Algo decides.
+                self.store.save_analysis_candles(
+                    pair.key, candles.timeframe_sec,
+                    pair.hedge_ratio or 1.0, [closed])
+            except Exception as e:
+                logging.error('[ANALYSIS %s] could not save a candle: %s',
+                              pair.key, e)
+        stats = candles.stats()
+        mean, sigma, source = None, None, 'analysis'
+        if body and body.get('mean') is not None and body.get('sigma'):
+            mean, sigma, source = body['mean'], body['sigma'], 'algo'
+        elif stats.get('ready'):
+            mean, sigma = stats['mean'], stats['sigma']
         if mean is None or not sigma:
+            return {'z': None, 'mean': mean, 'sigma': sigma, 'stats': stats,
+                    'source': source, 'candles': candles}
+        return {'z': (md['mid_spread'] - mean) / sigma, 'mean': mean,
+                'sigma': sigma, 'stats': stats, 'source': source,
+                'candles': candles}
+
+    def _track_excursions(self, pair, md, reading, now):
+        """The ±2 / ±3 sigma counters. Fed from the shared reading, so
+        they count with the Algo off as well as on."""
+        if not reading or reading.get('z') is None:
             return
         tracker = self._excursion(pair.key, now)
-        what = tracker.tally((md['mid_spread'] - mean) / sigma, now)
+        what = tracker.tally(reading['z'], now)
         last = self._excursions_saved.get(pair.key)
         if what == 'event' or (what and (
                 last is None or now - last >= self.ANALYSIS_SAVE_SEC)):
@@ -1173,6 +1468,391 @@ class Coordinator:
                 self.store.save_excursions(key, tracker.to_dict())
             except Exception as e:
                 logging.error('could not save the excursions: %s', e)
+
+    #: How long a hypothetical trade is watched forward before it is
+    #: called EXPIRED. A mean reversion that has not happened in a day
+    #: is not the trade that was signalled.
+    SIGNAL_WATCH_HOURS = 24.0
+
+    def broker_day(self):
+        """Today on the BROKER's clock, as YYYY-MM-DD.
+
+        The same day the Algo counts its trades over (`_algo_gates`),
+        so "5 Nov" on the Analysis tab and "5 Nov" in the day limits
+        are one day and not two. None where the offset is unmeasured —
+        and unmeasured is not "use this machine's date", which would
+        file a row under a day it did not happen on.
+        """
+        now = self.session_clock.broker_now()
+        return None if now is None else now.date().isoformat()
+
+    def _signal_store(self):
+        """This process's live signals, per ladder, reopened from the
+        database at first use so a restart keeps watching what it was
+        watching."""
+        if self._signals is None:
+            self._signals = {}
+            self._arming = {}
+            if self.store is not None:
+                try:
+                    for row in self.store.open_signals():
+                        self._signals.setdefault(row['pair_key'],
+                                                 []).append(row)
+                    self._arming = self.store.signal_arming()
+                except Exception as e:
+                    logging.error('could not reopen the signals: %s', e)
+        return self._signals
+
+    def _shadow_for(self, pair, now):
+        """This ladder's shadow Algo, restored from what was saved, with
+        the stretches that were armed when the process stopped."""
+        self._signal_store()
+        shadow = self._shadow_algos.get(pair.key)
+        if shadow is None:
+            saved = (self._arming.get(pair.key) or {}).get('shadow')
+            shadow = ShadowAlgo(getattr(pair, 'algo_params', None), saved,
+                                now=now)
+            self._shadow_algos[pair.key] = shadow
+            self._episodes[pair.key] = {
+                row['side']: {'row': row}
+                for row in self._signals.get(pair.key, [])
+                if row['state'] == signals.ARMED}
+        return shadow
+
+    def _save_shadow_algo(self, pair_key, now, force=False):
+        """The shadow's arming, cooldown, day and warm-up, so a restart
+        neither re-arms a spread that has not moved nor forgets the day's
+        count. Every ten seconds for the warm-up; at once on a decision."""
+        if self.store is None:
+            return
+        shadow = self._shadow_algos.get(pair_key)
+        if shadow is None:
+            return
+        last = self._shadow_algo_saved.get(pair_key)
+        if not force and last is not None and \
+                now - last < self.ANALYSIS_SAVE_SEC:
+            return
+        self._shadow_algo_saved[pair_key] = now
+        body = {'shadow': shadow.to_dict(now)}
+        self._arming[pair_key] = body
+        try:
+            self.store.save_signal_arming(pair_key, body)
+        except Exception as e:
+            logging.error('could not save the shadow Algo: %s', e)
+
+    def _write_signal(self, row):
+        if self.store is None:
+            return row
+        try:
+            row['id'] = self.store.save_signal(row)
+        except Exception as e:
+            logging.error('could not record the signal: %s', e)
+        return row
+
+    @staticmethod
+    def _shadow_ref(row):
+        """The id the shadow knows an open row's trade by. Rebuilt from
+        the row itself, so it survives a restart without a column."""
+        return f"sig:{row['side']}:{float(row['entered_at']):.3f}"
+
+    def _shadow_position(self, pair, md, row, params, settings):
+        """An open journal row as the Algo reads a position - priced on
+        THIS pass by `_position_levels`, exactly as a live position is,
+        with the margin and ATR it froze at entry. The levels are kept on
+        the row, so the journal shows what the Algo is judging it on."""
+        trade = SimpleNamespace(side=SpreadSide(row['side']),
+                                entry_spread=row.get('entry'),
+                                quantity=row.get('quantity') or 1.0,
+                                spread_units=row.get('units'))
+        lv = self._position_levels(pair, md, trade, params, settings,
+                                   row.get('entry_margin'),
+                                   row.get('entry_atr'),
+                                   row.get('entry_sigma'))
+        row['break_even'], row['tp'], row['sl'] = \
+            lv['break_even'], lv['tp'], lv['sl']
+        closing = self._closing_spread(md, row['side'])
+        return {'position_id': self._shadow_ref(row), 'side': row['side'],
+                'entry_spread': row.get('entry'),
+                'opened_at': row.get('entered_at'),
+                'break_even': row['break_even'],
+                'tp': row['tp'], 'sl': row['sl'],
+                'net_pnl': signals.net_at(row, closing)}
+
+    def _track_signals(self, pair, md, body, reading, settings, now):
+        """Journal what the Algo decides - with the Algo on or off.
+
+        THE ALGO'S OWN CODE DECIDES. Every row here is a decision of
+        `shadow.ShadowAlgo`: the live Algo's `AlgoSignal`, fed this
+        poll's market, the live desk's gates and the same filters, with
+        the journal's open rows as its positions. Nothing is sent.
+
+        This replaced a COPY of the Algo's rules that did not match the
+        Algo, and the differences were trades: one z off the mid for
+        both sides where the Algo reads each side's executable price; no
+        edge filter while the Algo was on; a new trade on every signal
+        where the Algo holds one; trading through a stale feed. On a
+        live desk it showed dozens of trades in an afternoon in which
+        the real Algo took none.
+
+        A STRETCH is one row: from the moment the Algo is engaged on a
+        side (armed, or confirming) until it lets go. It ends ENTERED,
+        BLOCKED - held back, in the Algo's words - or NO_ENTRY, never
+        confirmed. An entered row is closed by the Algo's own exit.
+        """
+        if not md:
+            return []
+        live = self._signal_store().setdefault(pair.key, [])
+        shadow = self._shadow_for(pair, now)
+        self._size_algo(pair)
+        params = algo_module.params_for(pair)
+        shadow.retune(params)
+        # ONE BAND. The running Algo's own candles when it is on, so the
+        # journal and the desk read the same z; the analysis band when it
+        # is off - fed from the same MT5 bars, so they converge.
+        candles = self.algos.candles(pair.key) if body is not None else None
+        if candles is None:
+            candles = (reading or {}).get('candles') or self._band(pair)
+        closed = [candles.closed[b] for b in sorted(candles.closed)]
+        stats = candles.stats()
+        gates = self._algo_gates(pair, md)
+        if candles is not self.algos.candles(pair.key):
+            gates['levels'] = self._levels_gate(
+                pair, md, atr_for=lambda n: algofilters.atr(closed, n))
+        if body is not None and body.get('warmup'):
+            # The running Algo's warm-up: the two cannot disagree about
+            # whether the feed has been watched.
+            gates['warmup'] = body['warmup']
+        opened = [r for r in live if r['state'] == signals.OPEN
+                  and r.get('entered_at') is not None]
+        positions = [self._shadow_position(pair, md, r, params, settings)
+                     for r in opened]
+        decided = shadow.step(now, md, stats, candles.closes(), gates,
+                              gates.get('cost'), positions)
+
+        # The chart: this poll's spread, and the z the Algo's own code
+        # read off it.
+        self.tape.observe(pair.key, now, md, decided, params)
+
+        day = self.broker_day()
+        mode = self.algos.mode(pair.key) or 'OFF'
+        episodes = self._episodes.setdefault(pair.key, {})
+        z_of = {'SELL': decided.get('z_sell'), 'BUY': decided.get('z_buy')}
+        armed = decided.get('armed') or {}
+        streak = decided.get('streak') or {}
+        confirm = params['confirm_ticks']
+        changed, new_rows = False, []
+
+        def stretch(side):
+            """The row for the stretch this side is in, opening one."""
+            nonlocal changed
+            episode = episodes.get(side)
+            if episode is None:
+                row = signals.new_signal(
+                    pair.key, signals.ALGO, side, now,
+                    z_of[side] if z_of[side] is not None else 0.0, params,
+                    broker_day=day, threshold=params['entry_z'])
+                row['algo_mode'] = mode
+                # The spread price behind that z - the same executable
+                # side the Algo read it off - blocked or not.
+                spread = (md or {}).get('short_spread' if side == 'SELL'
+                                        else 'long_spread')
+                row['armed_spread'] = (None if spread is None
+                                       else round(float(spread), 6))
+                row.update(self._leg_identity(pair))
+                # The edge filter's reading as the signal is recorded.
+                # Overwritten by the one it is ENTERED or held back at,
+                # which is the reading that decided it.
+                edge = (decided.get('edge_by_side') or {}).get(side) or {}
+                row['edge_ratio'] = edge.get('ratio')
+                row['edge_required'] = edge.get('required')
+                live.append(self._write_signal(row))
+                new_rows.append(row)
+                episode = episodes[side] = {'row': row}
+                changed = True
+            return episode
+
+        # 1. The Algo's own exits, on the trades it is in.
+        by_ref = {self._shadow_ref(r): r for r in opened}
+        for intent in decided['intents']:
+            if intent['action'] == 'ENTER':
+                continue
+            row = by_ref.get(intent.get('position_id'))
+            if row is None:
+                continue
+            signals.close(row, now, intent.get('reason'),
+                          intent.get('spread'), intent.get('z'))
+            shadow.scored(row.get('net_pnl'))
+            self._write_signal(row)
+            changed = True
+
+        # 2. Each side the Algo is engaged on is one stretch.
+        for side in ('SELL', 'BUY'):
+            engaged = bool(armed.get(side)) or (streak.get(side) or 0) > 0
+            if engaged:
+                episode = stretch(side)
+                row = episode.get('row')
+                if row is None or row['state'] != signals.ARMED:
+                    continue
+                if decided.get('blocked_side') == side:
+                    if row.get('block_reason') != decided.get('blocked'):
+                        signals.note_block(row, decided.get('blocked'),
+                                           decided.get('blocked_edge'))
+                        self._write_signal(row)
+                        changed = True
+                elif decided.get('state') in ('IN_POSITION', 'EXIT') and \
+                        (streak.get(side) or 0) >= confirm and \
+                        not row.get('block_reason'):
+                    # Confirmed while the Algo was already in a trade. It
+                    # holds one at a time, so this one is not taken.
+                    signals.note_block(row, 'one trade at a time - the '
+                                            'Algo was already in a trade')
+                    self._write_signal(row)
+                    changed = True
+
+        # 3. The Algo's entries.
+        for intent in decided['intents']:
+            if intent['action'] != 'ENTER':
+                continue
+            side = intent['side']
+            episode = stretch(side)
+            row = episode.get('row')
+            if row is None or row['state'] != signals.ARMED:
+                continue
+            row['block_reason'] = None        # it cleared: the entry counts
+            # Entered at the price the Algo's intent names - its own
+            # executable side - and sized as its order would be. Margin
+            # and ATR are FROZEN here, as a live position freezes them,
+            # and the levels come from the same arithmetic a live
+            # position's do (`_position_levels`).
+            qty = params['algo_qty']
+            one = sizing.spread_units(pair.clip_lots_b,
+                                      (pair.meta_b or {}).get('contract_size'))
+            side_params = algo_module.for_side(params, side)
+            row['entry_margin'] = (self.margin_detail(pair, side)
+                                   or {}).get('money')
+            row['entry_atr'] = (
+                algofilters.atr(closed, side_params['atr_period'])
+                if 'ATR' in (side_params['stop_mode'],
+                             side_params['target_mode']) else None)
+            row['entry_sigma'] = (
+                self.daily_sigma(pair)
+                if 'VOL' in (side_params['stop_mode'],
+                             side_params['target_mode']) else None)
+            trade = SimpleNamespace(side=SpreadSide(side),
+                                    entry_spread=intent.get('spread'),
+                                    quantity=qty,
+                                    spread_units=(one * qty) if one else None)
+            lv = self._position_levels(pair, md, trade, params, settings,
+                                       row['entry_margin'], row['entry_atr'],
+                                       row['entry_sigma'])
+            signals.enter(row, now, intent.get('z'),
+                          {'entry': intent.get('spread'),
+                           'break_even': lv['break_even'],
+                           'tp': lv['tp'], 'sl': lv['sl']},
+                          trade.spread_units, self._entry_legs(md, side),
+                          qty)
+            edge = intent.get('edge') or {}
+            row['edge_ratio'] = edge.get('ratio')
+            row['edge_required'] = edge.get('required')
+            self._write_signal(row)
+            # The arming is spent by the entry it gave; the stretch is
+            # over for the journal even while the spread sits in it.
+            episode['row'] = None
+            changed = True
+
+        # 4. A stretch the Algo has let go of without entering.
+        for side in ('SELL', 'BUY'):
+            engaged = bool(armed.get(side)) or (streak.get(side) or 0) > 0
+            episode = episodes.get(side)
+            if engaged or episode is None:
+                continue
+            row = episode.get('row')
+            del episodes[side]
+            if row is None or row['state'] != signals.ARMED:
+                continue
+            signals.settle_unentered(row, now, self._why_not_entered(params))
+            self._write_signal(row)
+            changed = True
+
+        # 5. Mark what is open: its best, its worst, whether it came back.
+        for row in opened:
+            if row['state'] != signals.OPEN:
+                continue
+            closing = self._closing_spread(md, row['side'])
+            # The z of the price it would close at - the Algo's own
+            # reading for that side.
+            z_close = z_of['BUY'] if row['side'] == 'SELL' else z_of['SELL']
+            if signals.mark(row, closing, z_close, now):
+                self._write_signal(row)
+                changed = True
+
+        self._signals[pair.key] = [r for r in live
+                                   if r['state'] != signals.CLOSED]
+        self._save_shadow_algo(pair.key, now, force=changed)
+        return new_rows
+
+    def _leg_identity(self, pair):
+        """Each leg's account, by the name it has on the Exchanges page,
+        and the broker that account is at - the terminal's own word for
+        it (its company, else its server), read live. None, not a guess,
+        when the terminal could not be read."""
+        out = {}
+        for leg, account in (('a', pair.account_a), ('b', pair.account_b)):
+            info = self.account_info(account) or {}
+            if not isinstance(info, dict):
+                info = getattr(info, '_asdict', lambda: {})()
+            broker = info.get('company') or info.get('server')
+            if not broker:
+                configured = self.config.accounts.get(account)
+                broker = getattr(configured, 'server', None)
+            out[f'leg_{leg}_account'] = account
+            out[f'leg_{leg}_broker'] = broker or None
+        return out
+
+    @staticmethod
+    def _why_not_entered(params):
+        """Why a stretch nothing refused was never entered, in the
+        Algo's terms."""
+        confirm = params['confirm_ticks']
+        needs = (f'{confirm} fresh prices in a row' if confirm > 1
+                 else 'a fresh price')
+        if params['reentry_on']:
+            back_at = params['entry_z'] - params['reentry_back']
+            floor = back_at * (1.0 - params['reentry_window_pct'] / 100.0)
+            return (f'came back through the window ({back_at:.2f}\u03c3 to '
+                    f'{floor:.2f}\u03c3) before {needs} confirmed it')
+        return (f'fell back inside {params["entry_z"]:.2f}\u03c3 before '
+                f'{needs} confirmed it')
+
+    @staticmethod
+    def _closing_spread(md, side):
+        """The spread a position on `side` would CLOSE at — the
+        opposite executable side, the same convention the ladder, the
+        mark and the slippage report use."""
+        if not md or side not in ('BUY', 'SELL'):
+            return None
+        return executable_spread(md, SpreadSide(side), closing=True)
+
+    @staticmethod
+    def _entry_legs(md, side):
+        """Each leg's executable price for an entry on `side`.
+
+        The spread is `B - beta x A`: selling it sells B and buys A, so
+        B crosses the bid and A the offer. Buying it is the mirror.
+        Unreadable stays None - a leg priced at 0 reads as a fill.
+        """
+        if not md or side not in ('BUY', 'SELL'):
+            return {'leg_a_side': None, 'leg_a_entry': None,
+                    'leg_b_side': None, 'leg_b_entry': None}
+        a_side = 'SELL' if side == 'BUY' else 'BUY'
+        b_side = side
+        return {
+            'leg_a_side': a_side,
+            'leg_a_entry': md.get('leg_a_bid' if a_side == 'SELL'
+                                  else 'leg_a_ask'),
+            'leg_b_side': b_side,
+            'leg_b_entry': md.get('leg_b_bid' if b_side == 'SELL'
+                                  else 'leg_b_ask')}
 
     def reset_excursions(self, pair_key=None):
         """Zero the z-score excursion counters (one ladder, or all)."""
@@ -1193,61 +1873,118 @@ class Coordinator:
         if not self.algos.is_on(pair.key):
             return None
         try:
-            return self.algos.observe(pair, md, self._algo_positions(pair, md),
+            self._size_algo(pair)
+            rows = self._algo_positions(pair, md)
+            if self.algos.mode(pair.key) != algo_module.LIVE:
+                # SIGNALS: the trader's fills on one side are ONE
+                # position to read and to exit - one average, one
+                # target, one stop, one alert. LIVE is never FOLDED into
+                # one row: it closes each fill by its own tickets. Its
+                # trade and its add share the averaged levels
+                # (`_average_algo_adds`); a manual fill never does.
+                rows = combined.combine(rows, self._closes_working(pair))
+            return self.algos.observe(pair, md, rows,
                                       self._algo_gates(pair, md))
         except Exception as e:
             logging.exception('[ALGO %s] skipped this pass: %s', pair.key, e)
             return None
+
+    def _closes_working(self, pair):
+        """Position id -> quantity already working to CLOSE it."""
+        out = {}
+        for order in self.book.orders(pair.key):
+            if order.position_id:
+                out[order.position_id] = out.get(order.position_id, 0.0) \
+                    + float(order.remaining or 0.0)
+        return out
+
+    def _position_levels(self, pair, md, position, ladder_params,
+                         ladder_settings, margin, atr, sigma=None):
+        """The break-even, take-profit and stop the Algo judges ONE
+        position against, and the setting behind each.
+
+        One function for the live Algo's real positions and for the
+        signal journal's shadow trades, so the two are priced by the
+        same arithmetic. They were priced by two once, and with "TP %
+        of margin" at 0 the live position's target was break-even while
+        the journal's was none at all - its trade never closed, and the
+        shadow, holding it, refused the next signal.
+
+        `margin`, `atr` and `sigma` (the spread's DAILY sigma, for VOL
+        levels) are the ones frozen at entry; a position-like
+        object needs `side`, `entry_spread`, `quantity`, `spread_units`.
+        """
+        nights = float(ladder_settings.get('BREAK_EVEN_NIGHTS', 0.0) or 0.0)
+        # THIS position's side's exits: the ladder's, with the side's
+        # own values over them where it has any.
+        params = algo_module.for_side(ladder_params, position.side)
+        settings = ladder_settings
+        if params['tp_pct'] is not None:
+            settings = dict(ladder_settings,
+                            TP_TARGET_PCT_OF_MARGIN=params['tp_pct'])
+        pct = settings.get('TP_TARGET_PCT_OF_MARGIN')
+        levels = takeprofit.for_position(
+            position, md, pair, settings, margin, nights=nights,
+            carry_for=self.holding_carry(pair, position.side.value,
+                                         nights)) or {}
+        tp = levels.get('tp')
+        if pct and not levels.get('target_points'):
+            # A target was asked for and could not be priced (no
+            # margin from the terminals yet). Break-even is not the
+            # target, so no profit exit is signalled on it.
+            tp = None
+        be = levels.get('break_even')
+        stop = self._algo_stop_points(
+            pair, position.quantity or 1.0,
+            takeprofit.one_spread_units(position), margin, params=params)
+        if params['stop_mode'] == 'ATR':
+            # A multiple of the ATR at entry; unmeasured stays
+            # unmeasured - never a stop placed on nothing.
+            stop = (params['atr_stop_mult'] * atr
+                    if params['stop_loss_on'] and atr else None)
+        if params['target_mode'] == 'ATR':
+            tp = None if not atr or be is None else (
+                be + params['atr_target_mult'] * atr
+                if position.side is SpreadSide.BUY
+                else be - params['atr_target_mult'] * atr)
+        if params['stop_mode'] == 'VOL':
+            # A multiple of the spread's DAILY sigma at entry; unmeasured
+            # stays unmeasured - never a stop placed on nothing.
+            stop = (params['vol_stop_mult'] * sigma
+                    if params['stop_loss_on'] and sigma else None)
+        if params['target_mode'] == 'VOL':
+            tp = None if not sigma or be is None else (
+                be + params['vol_target_mult'] * sigma
+                if position.side is SpreadSide.BUY
+                else be - params['vol_target_mult'] * sigma)
+        sl = None
+        if stop is not None and be is not None:
+            sl = be - stop if position.side is SpreadSide.BUY \
+                else be + stop
+        return {'break_even': be, 'tp': tp, 'sl': sl, 'stop': stop,
+                'pct': pct, 'settings': settings, 'params': params}
 
     def _algo_positions(self, pair, md):
         """This ladder's open positions as the Algo reads them: each with
         the break-even and take-profit the Exit panel shows for it."""
         ladder_settings = pair.exit_settings(self.config.settings)
         nights = float(ladder_settings.get('BREAK_EVEN_NIGHTS', 0.0) or 0.0)
-        ladder_params = algo_module.clean_params(pair.algo_params)
+        ladder_params = algo_module.params_for(pair)
         rows = []
         for position in self.book.positions(pair.key):
-            # THIS position's side's exits: the ladder's, with the side's
-            # own values over them where it has any.
             params = algo_module.for_side(ladder_params, position.side)
-            settings = ladder_settings
-            if params['tp_pct'] is not None:
-                settings = dict(ladder_settings,
-                                TP_TARGET_PCT_OF_MARGIN=params['tp_pct'])
-            pct = settings.get('TP_TARGET_PCT_OF_MARGIN')
             margin = self.entry_margin(pair, position)
-            levels = takeprofit.for_position(
-                position, md, pair, settings, margin, nights=nights,
-                carry_for=self.holding_carry(pair, position.side.value,
-                                             nights)) or {}
-            tp = levels.get('tp')
-            if pct and not levels.get('target_points'):
-                # A target was asked for and could not be priced (no
-                # margin from the terminals yet). Break-even is not the
-                # target, so no profit exit is signalled on it.
-                tp = None
-            _gross, net_pnl, _closing = mark_position(position, md, settings)
-            be = levels.get('break_even')
             atr = None
             if 'ATR' in (params['stop_mode'], params['target_mode']):
                 atr = self.entry_atr(pair, position)
-            stop = self._algo_stop_points(
-                pair, position.quantity or 1.0,
-                takeprofit.one_spread_units(position), margin, params=params)
-            if params['stop_mode'] == 'ATR':
-                # A multiple of the ATR at entry; unmeasured stays
-                # unmeasured - never a stop placed on nothing.
-                stop = (params['atr_stop_mult'] * atr
-                        if params['stop_loss_on'] and atr else None)
-            if params['target_mode'] == 'ATR':
-                tp = None if not atr or be is None else (
-                    be + params['atr_target_mult'] * atr
-                    if position.side is SpreadSide.BUY
-                    else be - params['atr_target_mult'] * atr)
-            sl = None
-            if stop is not None and be is not None:
-                sl = be - stop if position.side is SpreadSide.BUY \
-                    else be + stop
+            sigma = None
+            if 'VOL' in (params['stop_mode'], params['target_mode']):
+                sigma = self.entry_sigma(pair, position)
+            lv = self._position_levels(pair, md, position, ladder_params,
+                                       ladder_settings, margin, atr, sigma)
+            settings, pct, stop = lv['settings'], lv['pct'], lv['stop']
+            be, tp, sl = lv['break_even'], lv['tp'], lv['sl']
+            _gross, net_pnl, _closing = mark_position(position, md, settings)
             # What each level is worth to the WHOLE position, net: break
             # even is after every cost, so the distance from it times k
             # is the net P&L closing there. Unpriced stays None.
@@ -1274,7 +2011,66 @@ class Coordinator:
                          # THIS side's multiples, for the panel's note.
                          'atr_stop_mult': params['atr_stop_mult'],
                          'atr_target_mult': params['atr_target_mult'],
+                         'entry_sigma': sigma,
+                         'vol_stop_mult': params['vol_stop_mult'],
+                         'vol_target_mult': params['vol_target_mult'],
+                         # ...and the settings each level came OUT of,
+                         # so the Analysis tab can say which number in
+                         # the settings put the stop where it was.
+                         'tp_pct': pct,
+                         'stop_loss_pct': (params['stop_loss_pct']
+                                           if params['stop_loss_on']
+                                           else None),
+                         'entry_margin': margin,
+                         'entry_margin_source': position.entry_margin_source,
+                         'stop_points': stop,
+                         'spread_units': units,
                          **self._leg_marks(position, md)})
+        return self._average_algo_adds(rows)
+
+    @staticmethod
+    def _average_algo_adds(rows):
+        """THE ADD IS AVERAGED: when the Algo holds two or more fills on
+        one side (its trade and its add), every one of them is judged
+        against the COMBINED break-even, take-profit and stop - the
+        weighted average `combined.combine` works out, exact because each
+        fill's P&L is linear in the closing price. So they come off
+        together, at the average's levels - and `algo_exit` closes every
+        fill of the group, each by its own tickets.
+
+        Each fill keeps its own entry and its own row; `averaged` carries
+        the average entry, the total size and how many fills, for the
+        screen. Only the ALGO's fills: a manual position is never
+        averaged into the Algo's trade. (A parked position, when the desk
+        has one, must stay out of the average too.)"""
+        algo_rows = [r for r in rows if r.get('source') == ALGO_SOURCE]
+        for side in ('BUY', 'SELL'):
+            group = [r for r in algo_rows if r.get('side') == side]
+            if len(group) < 2:
+                continue
+            [whole] = combined.combine(group)
+            be, tp, sl = whole['break_even'], whole['tp'], whole['sl']
+            sign = 1.0 if side == 'BUY' else -1.0
+            for row in group:
+                units = row.get('spread_units')
+
+                def worth(level, units=units):
+                    if level is None or be is None or not units:
+                        return None
+                    return round(sign * (level - be) * units, 2)
+                row.update({
+                    'break_even': be, 'tp': tp, 'sl': sl,
+                    'tp_money': worth(tp), 'sl_money': worth(sl),
+                    'stop_points': (None if sl is None or be is None
+                                    else abs(sl - be)),
+                    'averaged': {'entry': whole['entry_spread'],
+                                 'quantity': whole['quantity'],
+                                 'fills': len(group),
+                                 'position_ids': whole['position_ids'],
+                                 'break_even': be,
+                                 'tp_money': whole['tp_money'],
+                                 'sl_money': whole['sl_money'],
+                                 'net_pnl': whole['net_pnl']}})
         return rows
 
     def entry_margin(self, pair, position):
@@ -1284,9 +2080,15 @@ class Coordinator:
         were set. Until the terminals can price it, None — never a
         guess."""
         if position.entry_margin is None:
-            margin = (self.margin_detail(pair) or {}).get('money')
+            detail = self.margin_detail(pair, position.side) or {}
+            margin = detail.get('money')
             if margin:
                 position.entry_margin = float(margin)
+                # Where it came from, kept with it: the terminals' own
+                # figure, or each leg's notional over its leverage when
+                # they could not price it - which is an estimate, and
+                # every screen that shows it says so.
+                position.entry_margin_source = detail.get('source')
                 self.remember(position)
         return position.entry_margin
 
@@ -1296,12 +2098,63 @@ class Coordinator:
         then FROZEN on the position and saved. None until it can be
         read - never a guess."""
         if position.entry_atr is None:
-            params = algo_module.clean_params(pair.algo_params)
+            params = algo_module.params_for(pair)
             value = self.algos.atr(pair.key, params['atr_period'])
             if value:
                 position.entry_atr = float(value)
                 self.remember(position)
         return position.entry_atr
+
+    def daily_sigma(self, pair):
+        """The spread's DAILY sigma now, in spread points - the figure a
+        VOL stop or target is a multiple of - or None until measured."""
+        return (self._vol_reading(pair) or {}).get('sigma')
+
+    def _vol_reading(self, pair):
+        """`algofilters.spread_daily_sigma` on both legs' MT5 daily
+        bars, read off the loop and kept a while, like the filters'
+        history (`_history_gate`). Only asked for by a ladder that sizes
+        a stop or target by VOL: nothing is fetched for a mode nobody
+        uses."""
+        beta = float(getattr(pair, 'hedge_ratio', None) or 1.0)
+
+        def read():
+            bars_a, bars_b, why = self._two_legs_rates(
+                pair, 1440, algofilters.VOL_WINDOW_DAYS + 8)
+            if why:
+                return {'sigma': None, 'note': why}
+            return algofilters.spread_daily_sigma(bars_a, bars_b, beta)
+
+        return self._history_gate(
+            'vol', pair, beta, self.CORR_REFRESH_SEC, self.CORR_RETRY_SEC,
+            lambda r: r.get('sigma') is not None, read, {'sigma': None})
+
+    def entry_sigma(self, pair, position):
+        """The daily sigma an open position's VOL stop and target are a
+        multiple of: read the first time it is priced, then FROZEN on the
+        position and saved - a stop never moves under a trade because
+        the market got wilder. None until it can be read - never a
+        guess."""
+        if getattr(position, 'entry_sigma', None) is None:
+            value = self.daily_sigma(pair)
+            if value:
+                position.entry_sigma = float(value)
+                self.remember(position)
+        return position.entry_sigma
+
+    def entry_width(self, position, md):
+        """The round turn of both legs' bid-ask (long - short, in spread
+        points) the first time a position is priced, then FROZEN on it
+        and saved: the Analysis tab's bid-ask cost for the trade is this
+        times k. Display only - nothing reads it to decide anything.
+        None until the market can be read - never a guess."""
+        if position.entry_width is None and md:
+            long_ = md.get('long_spread')
+            short = md.get('short_spread')
+            if long_ is not None and short is not None:
+                position.entry_width = float(long_) - float(short)
+                self.remember(position)
+        return position.entry_width
 
     @staticmethod
     def _leg_marks(position, md):
@@ -1322,9 +2175,245 @@ class Coordinator:
             out[f'leg_{leg}_side'] = side
             out[f'leg_{leg}_entry'] = entry
             out[f'leg_{leg}_now'] = now
+            out[f'leg_{leg}_volume'] = getattr(fill, 'volume', None)
         return out
 
-    def algo_backtest(self, pair_key, days=5, compare=True):
+    #: How far back a derived history reaches by default.
+    BACKFILL_DAYS = 30
+
+    def backfill_signals(self, pair_key=None, days=None):
+        """DERIVE the signals of the last `days` from MT5's own bars.
+
+        The live track only measures forward: it starts empty and fills
+        from the moment it is deployed, so it can say nothing about a
+        day that has already gone. This replays the ladder's own
+        settings back over MT5's history through `backtest.run` — the
+        same `algo.AlgoSignal` the live Algo runs, fed candles instead
+        of ticks — and writes what it would have traded as signal rows
+        stamped REPLAY.
+
+        It is a reading, not a measurement, and the difference is on
+        the screen: one look per candle cannot see a stop touched and
+        recovered inside one, and the bid-ask is today's width held
+        constant. Re-running replaces the derived rows rather than
+        adding a second copy of every trade; live rows are never
+        touched.
+
+        Sends nothing. It is `algo_backtest` with its answer written
+        down instead of drawn once.
+        """
+        days = max(1, min(int(days or self.BACKFILL_DAYS), 90))
+        keys = [pair_key] if pair_key else list(self.config.pairs)
+        out = {'ok': True, 'days': days, 'pairs': {}, 'written': 0,
+               'caveats': [], 'held': {}}
+        if self.store is None:
+            return {'ok': False, 'reason': 'no database to write to'}
+        for key in keys:
+            answer = self.algo_backtest(key, days=days, compare=False)
+            if not answer.get('ok'):
+                out['pairs'][key] = {'ok': False,
+                                     'reason': answer.get('reason')}
+                continue
+            pair = self.config.pairs[key]
+            params = algo_module.params_for(pair)
+            units = (self._algo_cost(pair).get('k') or 0.0) \
+                * params['algo_qty']
+            offset = self._offset_of(pair.account_a)
+            # The accounts and brokers the replay was read from: MT5's
+            # bars off these two terminals, as they are now.
+            legs = self._leg_identity(pair)
+            rows = []
+            for trade in answer.get('trades') or ():
+                opened = trade.get('opened_at')
+                row = signals.from_replay(
+                    trade, key, params,
+                    broker_day=backtest._broker_day(opened, offset),
+                    units=units or None)
+                row.update(legs)
+                rows.append(row)
+            try:
+                dropped = self.store.drop_replayed(key)
+                for row in rows:
+                    self.store.save_signal(row)
+            except Exception as e:
+                logging.error('[BACKFILL %s] could not write: %s', key, e)
+                out['pairs'][key] = {'ok': False, 'reason': str(e)}
+                continue
+            # WHY nothing was derived is the whole answer when
+            # nothing was: the replay ran, the Algo armed, and every
+            # entry was refused for a reason `backtest.run` counted.
+            # Dropping that dict left the screen saying '0 derived'
+            # with no way to tell a filter from a broken replay.
+            held = {str(reason): int(count) for reason, count
+                    in (answer.get('held') or {}).items()}
+            out['pairs'][key] = {'ok': True, 'derived': len(rows),
+                                 'replaced': dropped,
+                                 'candles': answer.get('summary', {}).get(
+                                     'candles'),
+                                 'held': held,
+                                 'note': answer.get('note')}
+            for reason, count in held.items():
+                out['held'][reason] = out['held'].get(reason, 0) + count
+            out['written'] += len(rows)
+            out['caveats'] = answer.get('caveats') or out['caveats']
+        return out
+
+    #: The pair chart's candle sizes, each built from finer MT5 bars so a
+    #: candle's high and low are the spread's own: (sub-bar minutes,
+    #: sub-bars per candle).
+    CHART_FRAMES = {15: (1, 15), 60: (5, 12), 240: (15, 16)}
+    #: Candles of history read for a chart: enough to zoom out to a few
+    #: days on 15-minute candles. The bands warm up on more before them.
+    CHART_CANDLES = 400
+    #: How long one ladder's candle history is reused. The newest candle
+    #: moves on the screen meanwhile, from the live 10-second candles;
+    #: this keeps thousands of bars off the trading connection.
+    CHART_HISTORY_SEC = 300.0
+
+    def chart_history(self, pair_key, timeframe_min=15):
+        """`_read_chart_history`, with every refusal written to the log:
+        the screen keeps drawing the last history it has, so a refresh
+        that fails is otherwise seen only as a chart that stops moving."""
+        answer = self._read_chart_history(pair_key, timeframe_min)
+        if not answer.get('ok'):
+            logging.warning('chart %s %sm: no fresh history - %s', pair_key,
+                            timeframe_min, answer.get('reason'))
+        return answer
+
+    def _read_chart_history(self, pair_key, timeframe_min=15):
+        """One ladder's spread as CANDLES of `timeframe_min` (15, 60 or
+        240), from MT5's own bars for both legs - full the moment the
+        engine starts, and days long. Reads only; sends nothing.
+
+        The bands are not here: the screen works them out over these
+        closes with the Algo's own arithmetic (an EMA middle, the
+        population sigma of the last `length` closes), so the newest
+        candle's band moves with the live price."""
+        pair = self.config.pairs.get(pair_key)
+        if pair is None:
+            return {'ok': False, 'reason': f'no pair {pair_key}'}
+        try:
+            timeframe_min = int(timeframe_min)
+        except (TypeError, ValueError):
+            timeframe_min = 15
+        frame = self.CHART_FRAMES.get(timeframe_min)
+        if frame is None:
+            return {'ok': False, 'reason': f'no {timeframe_min}-minute chart '
+                                           f'- 15, 60 or 240'}
+        now = self.clock()
+        cache = getattr(self, '_chart_history', None)
+        if cache is None:
+            cache = self._chart_history = {}
+        held = cache.get((pair_key, timeframe_min))
+        if held and now - held[0] < self.CHART_HISTORY_SEC:
+            return self._history_summary(held[1])
+        params = algo_module.params_for(pair)
+        sub_min, per = frame
+        count = (self.CHART_CANDLES + params['length'] * 5) * per
+        leg_a = self.legs.get(pair.account_a)
+        leg_b = self.legs.get(pair.account_b)
+        if leg_a is None or leg_b is None:
+            return {'ok': False, 'reason': 'a leg is not connected'}
+        try:
+            bars_a = leg_a.rates(pair.symbol_a, sub_min, count)
+            bars_b = leg_b.rates(pair.symbol_b, sub_min, count)
+        except Exception as e:
+            return {'ok': False, 'reason': f'MT5 history unavailable ({e})'}
+        if not bars_a or not bars_b:
+            which = 'leg A' if not bars_a else 'leg B'
+            return {'ok': False,
+                    'reason': f'MT5 returned no {sub_min}-minute bars for '
+                              f'{which} ({pair.symbol_a if not bars_a else pair.symbol_b})'}
+        offset_a = self._offset_of(pair.account_a)
+        offset_b = self._offset_of(pair.account_b)
+        if offset_a is None or offset_b is None:
+            return {'ok': False,
+                    'reason': "a broker's clock is not measured yet, so its "
+                              "bars cannot be placed in time"}
+        anchor = bands.round_offset(offset_a) or 0.0
+        candles = bands.spread_ohlc(
+            bars_a, bars_b, pair.hedge_ratio, sub_min * 60.0,
+            timeframe_min * 60.0, bands.round_offset(offset_a),
+            bands.round_offset(offset_b), anchor=anchor)
+        if not candles:
+            return {'ok': False, 'reason': 'the two legs share no bars'}
+        # The volume profile's measure, and - where there is none - why:
+        # MT5's TICK volume of both legs (price changes counted, not
+        # contracts or money). A leg whose bars carry none gives no
+        # profile at all, said in words; never a made-up one.
+        def has_ticks(bars):
+            return any((bar.get('tick_volume') or 0) > 0 for bar in bars)
+        missing = [f'leg {name} ({symbol})' for name, symbol, bars in
+                   (('A', pair.symbol_a, bars_a), ('B', pair.symbol_b, bars_b))
+                   if not has_ticks(bars)]
+        volume_note = None
+        if missing:
+            volume_note = (' and '.join(missing) + "'s MT5 bars carry no "
+                           'tick volume')
+        elif not any(c.get('f') for c in candles):
+            volume_note = "the two legs' bars with tick volume never meet"
+
+        def tidy(key, value):
+            if key == 't':
+                return value
+            if key == 'f':
+                return [[round(p, 6), round(q, 2)] for p, q in value]
+            return round(value, 2 if key == 'v' else 6)
+        answer = {
+            'ok': True, 'pair': pair_key, 'timeframe_min': timeframe_min,
+            'length': params['length'], 'entry_z': params['entry_z'],
+            'stop_z': params['stop_z'] if params['stop_z_on'] else None,
+            'algo_timeframe_min': params['timeframe_min'],
+            'anchor': anchor, 'at': now,
+            'volume_measure': 'tick', 'volume_note': volume_note,
+            'candles': [{k: tidy(k, v) for k, v in c.items()}
+                        for c in candles]}
+        cache[(pair_key, timeframe_min)] = (now, answer)
+        # Written to a file of its own, not returned through the command
+        # results: those are rewritten on every click's answer, and a
+        # history in them would make every click's answer heavier.
+        from .chart import history_path
+        # One writer at a time, each with its OWN tmp file. Two chart
+        # windows asking at once used to share one tmp name: the first
+        # rename took it, the second found nothing to rename (WinError 2)
+        # and its chart never read.
+        lock = self.__dict__.setdefault('_chart_history_lock',
+                                        threading.Lock())
+        with lock:
+            target = history_path(self.status_path)
+            tmp = f'{target}.{os.getpid()}.{threading.get_ident()}.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump({f'{key}#{tf}': body
+                           for (key, tf), (_, body) in list(cache.items())},
+                          f)
+            written = atomicfile.replace(tmp, target)
+        if not written:
+            # Not kept either: a history held here but not on disk was
+            # answered from this cache for five minutes while the screen
+            # read the old file - a chart frozen hours back, saying
+            # nothing.
+            cache.pop((pair_key, timeframe_min), None)
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            return {'ok': False,
+                    'reason': 'the candles were read from MT5 but '
+                              'chart_history.json could not be written '
+                              '(held open by another program?)'}
+        return self._history_summary(answer)
+
+    @staticmethod
+    def _history_summary(answer):
+        """What the command answers: that the history is written, not
+        the history itself."""
+        out = {key: answer.get(key) for key in ('ok', 'pair',
+                                                'timeframe_min', 'at')}
+        out['candles'] = len(answer.get('candles') or ())
+        return out
+
+    def algo_backtest(self, pair_key, days=5, compare=True, start=None,
+                      end=None):
         """Replay `days` of MT5's own 15-minute bars through this
         ladder's Algo, with its settings — and, beside it, the same run
         with re-entry and the trend filter off, so what they change is
@@ -1335,9 +2424,27 @@ class Coordinator:
         pair = self.config.pairs.get(pair_key)
         if pair is None:
             return {'ok': False, 'reason': f'no pair {pair_key}'}
+        window = None
+        if start or end:
+            # A WINDOW on the broker's clock, e.g. the one on an MT5
+            # chart. The history reaches back a day before it, so the
+            # Algo's band and arming are warm when the window opens - as
+            # they would have been live.
+            try:
+                window = backtest_window(start, end, self.clock(),
+                                         self._offset_of(pair.account_a))
+            except ValueError as e:
+                return {'ok': False, 'reason': str(e)}
+            days = int((self.clock() - window[0]) // 86400) + 2
+            if days > 30:
+                return {'ok': False, 'reason': 'the window starts more than '
+                                               '30 days back - MT5 history '
+                                               'is read up to 30 days'}
         days = max(1, min(int(days or 5), 30))
-        params = algo_module.clean_params(pair.algo_params)
+        params = algo_module.params_for(pair)
         rows, note = self.algos.history(pair, days)
+        if window is not None and rows:
+            rows = [r for r in rows if r[0] < window[1]]
         if not rows:
             return {'ok': False, 'reason': note or 'no history from MT5'}
         md = self.market.get(pair_key)
@@ -1365,24 +2472,63 @@ class Coordinator:
                                                         margin)}
         # Each side's own, where the side has its own exits.
         levels['by_side'] = {}
+        sigma = None
+        if any('VOL' in (own['stop_mode'], own['target_mode'])
+               for own in (algo_module.for_side(params, s)
+                           for s in ('SELL', 'BUY'))):
+            # VOL levels are a multiple of the daily sigma: TODAY's, on
+            # every replayed entry (the replay says so in its caveats).
+            sigma = self.daily_sigma(pair)
+            if not sigma:
+                return {'ok': False,
+                        'reason': 'a VOL stop or target needs the '
+                                  'spread\'s daily sigma, which is not '
+                                  'measured yet'}
         for side in ('SELL', 'BUY'):
             own = algo_module.for_side(params, side)
-            levels['by_side'][side] = {
-                'target_points': target_for(
-                    ladder_pct if own['tp_pct'] is None else own['tp_pct']),
-                'stop_points': self._algo_stop_points(pair, qty, k, margin,
-                                                      params=own)}
+            target = target_for(
+                ladder_pct if own['tp_pct'] is None else own['tp_pct'])
+            stop = self._algo_stop_points(pair, qty, k, margin, params=own)
+            if own['target_mode'] == 'VOL':
+                target = own['vol_target_mult'] * sigma
+            if own['stop_mode'] == 'VOL':
+                stop = (own['vol_stop_mult'] * sigma
+                        if own['stop_loss_on'] else None)
+            levels['by_side'][side] = {'target_points': target,
+                                       'stop_points': stop}
+        levels['daily_sigma'] = sigma
         cutoff = PairSession(pair, self.config).cutoff
         offset = self._offset_of(pair.account_a)
         result = backtest.run(rows, params, width, cost_in, levels, offset,
                               cutoff)
+        tf = params['timeframe_min'] * 60.0
+
+        def windowed(run):
+            # Only trades ENTERED inside the window; the candles before
+            # it warmed the Algo up and are not counted.
+            if window is None:
+                return run
+            inside = [r for r in rows if r[0] >= window[0]]
+            trades = [t for t in run['trades']
+                      if window[0] <= (t.get('opened_at') or 0) < window[1]]
+            return dict(run, trades=trades,
+                        summary=backtest.summarise(trades, inside, tf))
+        result = windowed(result)
+        # Each trade's worst and best point along the way, in money at k.
+        backtest.excursions(result['trades'], rows, k, qty)
         answer = {'ok': True, 'pair': pair_key, 'days': days,
-                  'width': width, 'levels': levels, **result}
+                  'width': width, 'levels': levels, 'k': k, 'qty': qty,
+                  **result}
+        if window is not None:
+            answer['window'] = {'from': window[0], 'to': window[1],
+                                'clock': '(broker time)',
+                                'offset_sec': offset,
+                                'timeframe_min': params['timeframe_min']}
         if compare:
             plain = dict(params, reentry_on=False, trend_on=False)
-            answer['without_protections'] = backtest.run(
+            answer['without_protections'] = windowed(backtest.run(
                 rows, plain, width, cost_in, levels, offset,
-                cutoff)['summary']
+                cutoff))['summary']
         return answer
 
     def _algo_stop_points(self, pair, quantity, units, margin=None,
@@ -1393,7 +2539,7 @@ class Coordinator:
         never 0, which would put the stop AT break-even. `params` are a
         side's own (`algo.for_side`); None is the ladder's."""
         if params is None:
-            params = algo_module.clean_params(pair.algo_params)
+            params = algo_module.params_for(pair)
         if not params['stop_loss_on'] or not params['stop_loss_pct']:
             return None
         if margin is None:
@@ -1421,22 +2567,337 @@ class Coordinator:
         # order was sent — refused inside the program, every time, with
         # nothing on the screen but an Algo that never traded.
         size = None
-        if md is not None:
-            qty = algo_module.clean_params(pair.algo_params)['algo_qty']
+        if algo_module.clean_params(pair.algo_params)['algo_margin'] > 0 \
+                and getattr(pair, 'algo_size_reason', None):
+            # SIZED BY MARGIN and the size could not be worked out: the
+            # entry waits, saying why - never sent on a guessed size.
+            size = pair.algo_size_reason
+        elif md is not None:
+            qty = algo_module.params_for(pair)['algo_qty']
             size = (self.executor.size(pair, md, qty) or {}).get('reason')
+        add_size, add_limit = self._add_gates(pair, md)
         return {'health': health, 'cutoff_min': cutoff_min, 'day': day,
                 'cost': self._algo_cost(pair), 'size': size,
-                'session': session, 'levels': self._levels_gate(pair, md)}
+                'add_size': add_size, 'add_limit': add_limit,
+                'session': session, 'levels': self._levels_gate(pair, md),
+                'calm': self._calm_gate(pair),
+                'coint': self._coint_gate(pair),
+                'corr': self._corr_gate(pair)}
 
-    def _levels_gate(self, pair, md):
+    def _add_gates(self, pair, md):
+        """(why the ADD's own size cannot be traded, why the ladder may
+        not hold one more position) - each in words, or None.
+
+        The add clears every gate the Algo's entry clears (`algo.
+        _entry_gate`); these two stand in for the trade's size gate.
+        Its SIZE is judged exactly as the trade's is - by the executor
+        that would send it, or, sized by margin, by whether MT5 has
+        priced it. Its LIMIT is the ladder's `max_positions`, counted in
+        the ALGO's own positions only while it is LIVE: a manual trade
+        beside it is the trader's and does not use up the Algo's room
+        (as `_add_room` counts only the Algo's fills). In SIGNALS the
+        Algo reads the trader's positions, and counts them all. A
+        manual CLICK still counts every position, the Algo's included
+        (`_over_position_limit`). Nothing here decides an exit."""
+        params = algo_module.params_for(pair)
+        if not params['add_on']:
+            return None, None
+        size = None
+        if params['add_size_by'] == 'MARGIN' and \
+                getattr(pair, 'algo_add_size_reason', None):
+            size = pair.algo_add_size_reason
+        else:
+            qty = algo_module.add_quantity(params)
+            if qty and md is not None:
+                size = (self.executor.size(pair, md, qty) or {}).get(
+                    'reason')
+        limit = getattr(pair, 'max_positions', None)
+        if self.algos.mode(pair.key) == algo_module.LIVE:
+            # The Algo's own: it opens at MARKET, so it has no working
+            # opening order of its own to count either.
+            mine = self.algos.owned(pair.key)
+            held = len([p for p in self.book.positions(pair.key)
+                        if p.position_id in mine])
+            working = 0
+        else:
+            held = len(self.book.positions(pair.key))
+            working = len([o for o in self.book.orders(pair.key)
+                           if not o.position_id])
+        over = None
+        if limit and held + working + 1 > limit:
+            over = (f'{held} open position{"s" if held != 1 else ""} - '
+                    f'{limit} is the most this ladder may hold (Max '
+                    f'positions)')
+        return size, over
+
+    # -- the filters that read the legs' own MT5 history ----------------------
+    #
+    # The calm filter (1-hour bars), the cointegration gate (15-minute
+    # bars) and the correlation break (daily bars) each read BOTH legs'
+    # history through `leg.rates` - the same MT5 `copy_rates_from_pos`
+    # the Algo's backfill and the chart read - OFF the trading loop, and
+    # keep the reading a while. They DECIDE nothing here: the reading goes
+    # into the Algo's gates, and `algodesk.judge_filters` holds an ENTRY
+    # back on it. Nothing here can reach an order, and no exit asks.
+
+    #: How often each is read again, and how soon after a read that
+    #: measured nothing.
+    CALM_REFRESH_SEC = 900.0
+    CALM_RETRY_SEC = 60.0
+    COINT_REFRESH_SEC = 900.0
+    COINT_RETRY_SEC = 120.0
+    CORR_REFRESH_SEC = 3600.0
+    CORR_RETRY_SEC = 120.0
+    #: The cointegration gate is read whether it blocks or not (it is
+    #: always shown). False switches its reads off: the test suite's legs
+    #: are fakes counting their calls, and a background read would race
+    #: the assertions. Its own tests switch it back on.
+    COINT_READS = True
+
+    def _history_gate(self, name, pair, key, refresh, retry, measured,
+                      read, waiting):
+        """One history-reading filter's reading for this ladder, kept
+        `refresh` seconds (`retry` after a read that measured nothing,
+        `measured(reading)` False); a changed `key` - a new lookback or
+        hedge ratio - reads again at once. The read runs in a thread of
+        its own (inline with the FILTER_HISTORY_SYNC setting), never
+        twice at once; until its first answer is in, `waiting`."""
+        store = self.__dict__.setdefault('_history_gates', {})
+        busy = self.__dict__.setdefault('_history_busy', set())
+        slot = (name, pair.key)
+        now = self.clock()
+        cached = store.get(slot)
+        if cached is not None and cached['key'] == key:
+            wait = refresh if measured(cached['reading']) else retry
+            if now - cached['at'] < wait:
+                return cached['reading']
+        if slot not in busy:
+            busy.add(slot)
+
+            def run():
+                try:
+                    reading = read()
+                except Exception as exc:          # never kill the loop
+                    logging.warning('%s: %s history not read: %s',
+                                    pair.key, name, exc)
+                    reading = dict(waiting, note=f'history not read ({exc})')
+                finally:
+                    busy.discard(slot)
+                store[slot] = {'at': self.clock(), 'key': key,
+                               'reading': reading}
+
+            if self.config.get('FILTER_HISTORY_SYNC'):
+                run()
+            else:
+                threading.Thread(target=run, daemon=True,
+                                 name=f'{name}-gate').start()
+        cached = store.get(slot)
+        if cached is None or cached['key'] != key:
+            return dict(waiting, note='reading the legs\' MT5 history')
+        return cached['reading']
+
+    def _two_legs_rates(self, pair, timeframe_min, count):
+        """(bars_a, bars_b, None) or (None, None, why in words)."""
+        leg_a = self.legs.get(pair.account_a)
+        leg_b = self.legs.get(pair.account_b)
+        if leg_a is None or leg_b is None:
+            return None, None, 'a leg is not connected'
+        try:
+            bars_a = leg_a.rates(pair.symbol_a, timeframe_min, count)
+            bars_b = leg_b.rates(pair.symbol_b, timeframe_min, count)
+        except Exception as e:
+            return None, None, f'MT5 history unavailable ({e})'
+        if not bars_a or not bars_b:
+            which, symbol = (('leg A', pair.symbol_a) if not bars_a
+                             else ('leg B', pair.symbol_b))
+            frame = ('daily' if timeframe_min == 1440
+                     else f'{timeframe_min}-minute')
+            return None, None, (f'MT5 returned no {frame} bars for {which} '
+                                f'({symbol})')
+        return bars_a, bars_b, None
+
+    def _clocks(self, pair):
+        """Both brokers' offsets to the quarter hour, or None for one
+        not measured yet: a bar that cannot be placed is not matched."""
+        return (bands.round_offset(self._offset_of(pair.account_a)),
+                bands.round_offset(self._offset_of(pair.account_b)))
+
+    def _calm_gate(self, pair):
+        """The calm filter's reading for this ladder: how far its two
+        legs' price ratio has moved over `calm_days`
+        (`algodesk.calm_move`), as {'moved_pct', 'then_at', 'now_at',
+        'note'}; 'moved_pct' None with a note when it cannot be measured.
+        None while the filter is off: nothing is fetched for a filter
+        nobody uses."""
+        params = algo_module.params_for(pair)
+        if not params['calm_on']:
+            return None
+        days = params['calm_days']
+
+        def read():
+            bars_a, bars_b, why = self._two_legs_rates(
+                pair, algodesk_module.CALM_BAR_MIN, int(days * 24) + 8)
+            if why:
+                return {'moved_pct': None, 'note': why}
+            offset_a, offset_b = self._clocks(pair)
+            if offset_a is None or offset_b is None:
+                return {'moved_pct': None,
+                        'note': "a broker's clock is not measured yet"}
+            reading = algodesk_module.calm_move(bars_a, bars_b, days,
+                                                offset_a, offset_b)
+            if reading is None:
+                return {'moved_pct': None,
+                        'note': f'the legs\' 1-hour history does not '
+                                f'reach {days:g} days back yet'}
+            return dict(reading, note=None)
+
+        return self._history_gate(
+            'calm', pair, days, self.CALM_REFRESH_SEC, self.CALM_RETRY_SEC,
+            lambda r: r.get('moved_pct') is not None, read,
+            {'moved_pct': None})
+
+    def _coint_gate(self, pair):
+        """The cointegration gate's reading for this ladder - its
+        spread's ADF t and half-life over `coint_days` of 15-minute
+        closes (`algodesk.coint_test`), as {'t', 'half_life_h', 'bars',
+        'then_at', 'now_at', 'note'}; 't' None with a note while it is
+        not measured. Always read, whether it blocks or not: it is shown
+        on the Coint chip either way."""
+        if not self.COINT_READS:
+            return None
+        params = algo_module.params_for(pair)
+        days = params['coint_days']
+        beta = float(getattr(pair, 'hedge_ratio', None) or 1.0)
+        bar_min = algodesk_module.COINT_BAR_MIN
+
+        def read():
+            bars_a, bars_b, why = self._two_legs_rates(
+                pair, bar_min, int(days * 24 * 60 / bar_min) + 32)
+            if why:
+                return {'t': None, 'note': why}
+            offset_a, offset_b = self._clocks(pair)
+            if offset_a is None or offset_b is None:
+                return {'t': None,
+                        'note': "a broker's clock is not measured yet"}
+            reading = algodesk_module.coint_test(bars_a, bars_b, beta, days,
+                                                 offset_a, offset_b)
+            if reading is None or reading.get('t') is None:
+                return {'t': None,
+                        'note': f'the legs\' 15-minute history does not '
+                                f'reach {days:g} days back yet'}
+            return dict(reading, note=None)
+
+        return self._history_gate(
+            'coint', pair, (days, beta), self.COINT_REFRESH_SEC,
+            self.COINT_RETRY_SEC, lambda r: r.get('t') is not None, read,
+            {'t': None})
+
+    def _corr_gate(self, pair):
+        """The legs' daily-move correlation (`algodesk.leg_correlation`)
+        for this ladder's correlation-break filter, with `reason` - why
+        it counts as broken, in words, or None. None while the filter is
+        off: nothing is fetched for a filter nobody uses. Logs, and
+        records, the moment a pair pauses or resumes."""
+        params = algo_module.params_for(pair)
+        states = self.__dict__.setdefault('_corr_state', {})
+        if not params['corr_on']:
+            states.pop(pair.key, None)
+            return None
+        recent_days = params['corr_recent_days']
+        window = algodesk_module.CORR_WINDOW_DAYS
+
+        def read():
+            bars_a, bars_b, why = self._two_legs_rates(
+                pair, algodesk_module.CORR_BAR_MIN, window + 5)
+            if why:
+                return {'moves': None, 'note': why}
+            return {'moves': algodesk_module.leg_moves(bars_a, bars_b),
+                    'note': None}
+
+        moves = self._history_gate(
+            'corr', pair, None, self.CORR_REFRESH_SEC, self.CORR_RETRY_SEC,
+            lambda r: bool(r.get('moves')), read, {'moves': None})
+        if moves.get('moves') is None:
+            reading = {'long': None, 'recent': None, 'days': None,
+                       'recent_days': recent_days,
+                       'note': moves.get('note') or 'daily bars not read'}
+        else:
+            reading = algodesk_module.leg_correlation(moves['moves'],
+                                                      recent_days)
+        why = algodesk_module.corr_break(reading, params['corr_min'],
+                                         params['corr_max_drop'])
+        broken = bool(why) and reading.get('recent') is not None
+        measured = reading.get('recent') is not None and \
+            reading.get('long') is not None
+        was = states.get(pair.key)
+        if measured and was is not None and was != broken:
+            text = (f'{pair.name}: Algo entries PAUSED - {why}' if broken
+                    else f'{pair.name}: Algo entries RESUME - the legs move '
+                         f'together again ({reading["recent"]:.2f} over '
+                         f'{reading["recent_days"]} days, normally '
+                         f'{reading["long"]:.2f})')
+            logging.warning('correlation break: %s', text)
+            if self.store is not None:
+                try:
+                    self.store.event('corr_break' if broken else
+                                     'corr_resume', pair.key, reason=text)
+                except Exception as exc:     # never let a record stop a poll
+                    logging.error('could not record a correlation break: '
+                                  '%s', exc)
+        if measured:                    # unmeasured is neither: no news
+            states[pair.key] = broken
+        return dict(reading, reason=why)
+
+    def _size_algo(self, pair):
+        """Work out the Algo's trade size from MONEY, when it is sized by
+        margin: Algo margin $ over what MT5 says one spread ties up, in
+        the DEARER of the two directions, so a trade in either tie up no
+        more than was set. Rounded down to 0.01 spread. Kept on the pair
+        for this poll (`algo_sized_qty`, `algo_size_reason`); off, both
+        are cleared and the Algo trades Algo qty as it always has."""
+        params = algo_module.clean_params(pair.algo_params)
+        pair.algo_sized_qty = None
+        pair.algo_size_reason = None
+        pair.algo_size_per_spread = None
+        pair.algo_add_sized_qty = None
+        pair.algo_add_size_reason = None
+        by_margin = params['algo_margin'] > 0
+        add_by_margin = params['add_on'] and \
+            params['add_size_by'] == 'MARGIN'
+        if not (by_margin or add_by_margin):
+            return None
+        per = []
+        for side in ('BUY', 'SELL'):
+            money = (self.margin_detail(pair, side) or {}).get('money')
+            if not money:
+                per = None
+                break
+            per.append(float(money))
+        per_spread = max(per) if per else None
+        pair.algo_size_per_spread = per_spread
+        if add_by_margin:
+            # The ADD by a total margin of its own: the same arithmetic,
+            # into its own size. Not worked out, the add is not sent and
+            # says why (`algo.params_for` reads it as 0).
+            pair.algo_add_sized_qty, pair.algo_add_size_reason = \
+                algo_module.size_by_margin(params['add_margin'], per_spread)
+        if not by_margin:
+            return None
+        pair.algo_sized_qty, pair.algo_size_reason = \
+            algo_module.size_by_margin(params['algo_margin'], per_spread)
+        return pair.algo_sized_qty
+
+    def _levels_gate(self, pair, md, atr_for=None):
         """The levels check for an entry, per SIDE when the sides have
         their own exits: {'SELL': reason, 'BUY': reason}. One reason (or
-        None) when both sides would get the same answer."""
-        sell = self._levels_check(pair, md, 'SELL')
-        buy = self._levels_check(pair, md, 'BUY')
+        None) when both sides would get the same answer. `atr_for`
+        (period -> ATR) reads the ATR off other candles than the running
+        Algo's - the signal journal's, with the Algo off."""
+        sell = self._levels_check(pair, md, 'SELL', atr_for)
+        buy = self._levels_check(pair, md, 'BUY', atr_for)
         return sell if sell == buy else {'SELL': sell, 'BUY': buy}
 
-    def _levels_check(self, pair, md, side=None):
+    def _levels_check(self, pair, md, side=None, atr_for=None):
         """Why the Algo's stop or target cannot be set for an entry NOW,
         in words, or None.
 
@@ -1447,20 +2908,31 @@ class Coordinator:
         second). Exits are never held by this. `side` reads that side's
         own exits; None is the ladder's.
         """
-        params = algo_module.clean_params(pair.algo_params)
+        params = algo_module.params_for(pair)
         if side is not None:
             params = algo_module.for_side(params, side)
         atr = None
         if 'ATR' in (params['stop_mode'], params['target_mode']):
-            atr = self.algos.atr(pair.key, params['atr_period'])
+            atr = (atr_for(params['atr_period']) if atr_for is not None
+                   else self.algos.atr(pair.key, params['atr_period']))
             if not atr:
                 return (f'levels: ATR({params["atr_period"]}) not measured '
                         f'yet - it needs {params["atr_period"] + 1} closed '
                         f'candles')
+        sigma = None
+        if 'VOL' in (params['stop_mode'], params['target_mode']):
+            reading = self._vol_reading(pair) or {}
+            sigma = reading.get('sigma')
+            if not sigma:
+                note = reading.get('note')
+                return ('levels: the spread\'s daily sigma is not measured '
+                        'yet' + (f' ({note})' if note else ''))
         if not params['stop_loss_on'] or md is None:
             return None
         if params['stop_mode'] == 'ATR':
             stop = params['atr_stop_mult'] * atr
+        elif params['stop_mode'] == 'VOL':
+            stop = params['vol_stop_mult'] * sigma
         else:
             stop = self._algo_stop_points(
                 pair, params['algo_qty'],
@@ -1485,7 +2957,7 @@ class Coordinator:
         from the live touches by the filters themselves.
         """
         settings = pair.exit_settings(self.config.settings)
-        qty = algo_module.clean_params(pair.algo_params)['algo_qty']
+        qty = algo_module.params_for(pair)['algo_qty']
         allowance = settings.get('SLIPPAGE_ALLOWANCE')
         return {'k': sizing.spread_units(
                     pair.clip_lots_b, (pair.meta_b or {}).get('contract_size')),
@@ -1593,6 +3065,15 @@ class Coordinator:
 
         every = float(self.config.get('STALE_LOG_EVERY_SEC', 60.0))
         now = self.clock()
+        started = getattr(self, '_started_clock', None)
+        if started is not None and now - started < float(
+                self.config.get('STARTUP_QUIET_SEC', 10.0)):
+            # The first seconds after a start: a leg has not sent its
+            # first price yet. Said on the screen and watched (a pending
+            # already resting is still pulled), but no warning and no
+            # re-subscribe - a fresh subscription is already on its way.
+            self.quoter.watch_dark(pair, reason)
+            return
         if now - self._dark_logged.get(key, 0.0) >= every:
             self._dark_logged[key] = now
             logging.critical('%s: %s', key, reason)
@@ -1631,6 +3112,32 @@ class Coordinator:
                         '(%s). If this repeats, the terminal is dropping the '
                         'subscription: add both symbols to Market Watch and '
                         'leave them there.', key, answer.get('reason'))
+
+    def _shut_market(self, pair, md):
+        """Why this ladder's market is SHUT now, in words, or None.
+
+        Shut needs BOTH: the hours the trader set for this ladder say it
+        is closed or in its daily break (`PairSession.quiet` - the
+        desk-wide cutoff alone says nothing), AND a leg's quote has
+        stopped moving past its stale limit (`md['stale_reason']`). A
+        quote that still ticks is a live market whatever the hours say,
+        and a ladder with no hours of its own is never shut: the Algo's
+        `stop_shut_hold` can then never hold a stop on an open market.
+        The broker's clock unmeasured is not shut either."""
+        stale = (md or {}).get('stale_reason')
+        if not stale:
+            return None
+        hours = PairSession(pair, self.config)
+        now = self.session_clock.broker_now()
+        if now is None or not hours.quiet(now):
+            return None
+        state = hours.state(now)
+        where = (f'in its daily break until {hours.brk[1][0]:02d}:'
+                 f'{hours.brk[1][1]:02d}' if state == 'BREAK' and hours.brk
+                 else 'outside its hours' + (
+                     f' (opens {hours.open[0]:02d}:{hours.open[1]:02d})'
+                     if hours.open else ''))
+        return f'{where} broker time, and {stale}'
 
     def _log_stale(self, key, pair, md):
         """Say what a frozen leg actually looks like, once a minute.
@@ -1714,7 +3221,7 @@ class Coordinator:
 
     # -- what a click does ---------------------------------------------------
 
-    def click(self, pair_key, side, level, quantity=None):
+    def click(self, pair_key, side, level, quantity=None, rest_only=False):
         """One click on one row. One click is ONE order.
 
         MARKET crosses both legs now with the clicked price as the
@@ -1727,9 +3234,163 @@ class Coordinator:
         click and a ladder click at the same price are the same order.
         """
         with self.lock:
+            if rest_only:
+                # A REMOTE order (the Telegram desk): it may only WAIT.
+                # Judged here, on the price the engine holds now, not on
+                # the copy a phone read seconds ago - a level at or
+                # through the market would fill at once, with nobody at
+                # the screen to see it.
+                refusal = (self.algos.remote_order_refusal(pair_key) or
+                           self._not_resting(pair_key, side, level) or
+                           self._not_one_at_a_time(pair_key, side, quantity))
+                if refusal:
+                    answer = self._refuse(pair_key, side, level, refusal)
+                    self._log_click(pair_key, side, level, quantity, answer)
+                    return answer
             answer = self._click(pair_key, side, level, quantity)
             self._log_click(pair_key, side, level, quantity, answer)
             return answer
+
+    def _not_resting(self, pair_key, side, level):
+        """Why a remote order at `level` would NOT simply rest - in
+        words, with the market as it is - or None when it would.
+
+        A BUY must be under the offer and a SELL over the bid, by at
+        least half a tick: anything else crosses. No price at all is a
+        refusal too: there is nothing to judge "away" against."""
+        pair = self.config.pairs.get(pair_key)
+        if pair is None:
+            return f'no pair {pair_key}'
+        md = self.market.get(pair_key)
+        side = SpreadSide(getattr(side, 'value', side))
+        bid = (md or {}).get('short_spread')
+        offer = (md or {}).get('long_spread')
+        if level is None:
+            return 'no price given'
+        if bid is None or offer is None:
+            return ('this ladder has no live price right now, so a resting '
+                    'order cannot be checked against the market - try '
+                    'again when it is priced')
+        edge = (pair.effective_increment() or 0.0) / 2.0
+        if side is SpreadSide.BUY and not level < offer - edge:
+            return (f'a BUY at {level:g} would cross the market now (offer '
+                    f'{offer:g}, bid {bid:g}) - from Telegram only a resting '
+                    f'order: a BUY below the offer')
+        if side is SpreadSide.SELL and not level > bid + edge:
+            return (f'a SELL at {level:g} would cross the market now (bid '
+                    f'{bid:g}, offer {offer:g}) - from Telegram only a '
+                    f'resting order: a SELL above the bid')
+        return None
+
+    def _not_one_at_a_time(self, pair_key, side, quantity):
+        """ONE POSITION AT A TIME, for a remote order - in words, or None.
+
+        Flat: one OPENING working order at a time - a second could fill
+        too and leave two positions on with nobody at the screen.
+        A position on: only a CLOSING order - the opposite side, for no
+        more than the position still has uncovered by closes already
+        working. Nothing from the phone adds to a position or flips it.
+
+        The trader at the screen keeps the ladder's freedom (add, flip,
+        scale); this is asked only for `rest_only` clicks."""
+        pair = self.config.pairs.get(pair_key)
+        if pair is None:
+            return f'no pair {pair_key}'
+        want = SpreadSide(getattr(side, 'value', side))
+        try:
+            qty = float(pair.default_quantity if quantity is None
+                        else quantity)
+        except (TypeError, ValueError):
+            return 'no quantity given'
+        positions = self.book.positions(pair_key)
+        working = self.book.orders(pair_key)
+        if any(getattr(p, 'source', MANUAL) == ALGO_SOURCE
+               for p in positions):
+            # A click never closes the Algo's position
+            # (`Book.positions_to_reduce`), so a "closing" order from the
+            # phone would OPEN beside it. Its own Flatten, CLOSE ALL or
+            # the Algo close it.
+            return (f'{pair_key} holds an Algo position - a click never '
+                    f'closes it, so from Telegram nothing rests beside it: '
+                    f'close it with Flatten, or trade at the screen')
+        if not positions:
+            if working:
+                order = working[0]
+                return (f'{pair_key} is flat with a working order already '
+                        f'({order.side.value} {order.remaining:g} at '
+                        f'{order.level:g}) - one at a time from Telegram: '
+                        f'cancel it first')
+            return None
+        same = [p for p in positions if p.side is want]
+        if same:
+            return (f'{pair_key} already holds a {want.value} position - from '
+                    f'Telegram a position is only closed, never added to: '
+                    f'send the other side')
+        open_qty = sum(float(p.quantity or 0.0) for p in positions)
+        covered = sum(float(o.remaining or 0.0) for o in working
+                      if o.side is want)
+        room = sizing.tidy(open_qty - covered)
+        if qty > room + 1e-9:
+            return (f'{pair_key} has {open_qty:g} on and {covered:g} already '
+                    f'working to close it - from Telegram a close covers at '
+                    f'most the {max(room, 0.0):g} left, it never opens the '
+                    f'other way')
+        return None
+    def _over_position_limit(self, pair, side, quantity):
+        """Why this click would hold more positions than the ladder
+        allows - in words - or None.
+
+        Counted: the positions open now, plus every working order that
+        would OPEN one (a working add that fills is the next position).
+        Only the OPENING part of a click is judged. A click that only
+        closes - the opposite side, no bigger than what it can cover -
+        is never refused: a guard must never prevent a close. The LIVE
+        Algo does not come through here (`_add_gates` is its own cap).
+
+        THE ALGO'S POSITIONS COUNT, and are never the click's to close
+        (`Book.positions_to_reduce`): an opposite click beside a LIVE
+        Algo's trade opens beside it, so they are counted as held. The
+        ladder's `max_positions` is the cap on everything it holds.
+        """
+        limit = getattr(pair, 'max_positions', None)
+        if not limit:
+            return None
+        want = getattr(side, 'value', side)
+        try:
+            qty = float(quantity)
+        except (TypeError, ValueError):
+            return None
+        positions = self.book.positions(pair.key)
+        same = [p for p in positions if p.side.value == want]
+        algo_held = sum(1 for p in positions if p.side.value != want
+                        and getattr(p, 'source', MANUAL) == ALGO_SOURCE)
+        opposite = [p for p in positions if p.side.value != want
+                    and getattr(p, 'source', MANUAL) != ALGO_SOURCE]
+        stays = len(opposite) + algo_held
+        if opposite and self.config.get('CLOSE_FIRST', True):
+            # Reduce before opening: the click covers what is not
+            # already working to close, oldest first.
+            free = sum(max(float(p.quantity or 0.0)
+                           - self.book.armed_by_hand(p.position_id), 0.0)
+                       for p in opposite)
+            if qty <= free + 1e-9:
+                return None                    # a close, only a close
+            stays = algo_held + sum(
+                1 for p in opposite
+                if self.book.armed_by_hand(p.position_id) > 1e-9)
+        openers = [o for o in self.book.orders(pair.key)
+                   if not o.position_id]
+        held = len(same) + stays
+        if held + len(openers) + 1 <= limit:
+            return None
+        parts = [f'{held} open position{"s" if held != 1 else ""}']
+        if openers:
+            parts.append(f'{len(openers)} working order'
+                         f'{"s" if len(openers) != 1 else ""} that would '
+                         f'open another')
+        return (f'{pair.key} already has {" and ".join(parts)} - '
+                f'{limit} is the most this ladder may hold. Close one, or '
+                f'cancel a working order, first. Closes are never refused.')
 
     def _log_click(self, pair_key, side, level, quantity, answer):
         """One line per click: what was asked for, and what came of it.
@@ -1767,10 +3428,14 @@ class Coordinator:
         pair = self.config.pairs.get(pair_key)
         if pair is None:
             return {'ok': False, 'reason': f'no pair {pair_key}'}
-        # Algo or Manual, never both: while this ladder's Algo is LIVE a
-        # NEW manual order is refused here, in words. Dry run and off
-        # refuse nothing. Closes do not come through this path.
-        refusal = self.algos.manual_order_refusal(pair_key)
+        # A manual order is taken whether or not this ladder's Algo is
+        # LIVE: the trader's trade sits beside the Algo's, which the
+        # click never closes (`Book.positions_to_reduce`) and the Algo
+        # never manages (`AlgoDesk.observe`). The order goes exactly as
+        # it would with the Algo off.
+        refusal = self._over_position_limit(
+            pair, side, pair.default_quantity if quantity is None
+            else quantity)
         if refusal:
             return self._refuse(pair_key, side, level, refusal)
         shared = self.legs_share_an_account(pair)
@@ -2647,6 +4312,7 @@ class Coordinator:
             for position in self.book.positions(key):
                 gross, net_pnl, closing = mark_position(
                     position, md, settings)
+                self.entry_width(position, md)
                 row = position.to_dict()
                 row.update({'gross_pnl': gross, 'net_pnl': net_pnl,
                             'closing_spread': closing,
@@ -2698,6 +4364,10 @@ class Coordinator:
                 'key': key, 'name': pair.name, 'enabled': pair.enabled,
                 'account_a': pair.account_a, 'account_b': pair.account_b,
                 'symbol_a': pair.symbol_a, 'symbol_b': pair.symbol_b,
+                # What one LOT is on each leg - MT5's, or the trader's
+                # override - so a fill can be priced as notional.
+                'contract_size_a': (pair.meta_a or {}).get('contract_size'),
+                'contract_size_b': (pair.meta_b or {}).get('contract_size'),
                 # What KIND of pair this is — the operator's own
                 # declaration, and the only thing that says whether a
                 # fair spread applies at all.
@@ -2729,10 +4399,30 @@ class Coordinator:
                     if getattr(p, 'source', MANUAL) == ALGO_SOURCE
                     and p.position_id not in self.algos.owned(key)],
                 'algo_params': algo_module.clean_params(pair.algo_params),
+                # The Algo's size AS IT WILL BE SENT, and how it was got:
+                # Algo qty, or Algo margin $ over MT5's margin a spread.
+                'algo_size': {
+                    'qty': algo_module.params_for(pair)['algo_qty'],
+                    'margin': algo_module.clean_params(
+                        pair.algo_params)['algo_margin'],
+                    'per_spread': getattr(pair, 'algo_size_per_spread',
+                                          None),
+                    'reason': getattr(pair, 'algo_size_reason', None)},
+                # What MT5 says ONE spread ties up in each direction -
+                # the ladder's $ margin keypad divides by these.
+                'margin_per_spread_buy': (self.margin_detail(pair, 'BUY')
+                                          or {}).get('money'),
+                'margin_per_spread_sell': (self.margin_detail(pair, 'SELL')
+                                           or {}).get('money'),
                 'algo_window': pair.algo_window,
                 'algo_block': self.algo_block(pair, md, row_exit),
                 'show_fair_window': pair.algo_window,   # the old name
                 'default_quantity': pair.default_quantity,
+                # Commission for ONE spread's round turn, both legs, both
+                # ends - the Sizing tab scales it to a capital's size.
+                # The same sum break-even uses; display only.
+                'commission_per_spread': takeprofit.commission(
+                    pair, settings, 1.0),
                 # The largest Qty either broker will take, so the
                 # keypad can stop offering a size that is a guaranteed
                 # refusal. None where neither broker caps volume.
@@ -2757,6 +4447,7 @@ class Coordinator:
                 'contract_a_mt5': (pair.meta_a or {}).get('contract_size_mt5'),
                 'contract_b_mt5': (pair.meta_b or {}).get('contract_size_mt5'),
                 'max_quote_age_sec': pair.max_quote_age_sec,
+                'max_positions': pair.max_positions,
                 'max_quote_age_effective': (
                     pair.max_quote_age_sec
                     if pair.max_quote_age_sec is not None
@@ -2779,6 +4470,9 @@ class Coordinator:
                 # the screen — nothing is sent to the broker.
                 'exit': row_exit,
                 'fair': self.fair_spread(pair, md),
+                # Each leg's expiry, red in the Algo window inside
+                # EXPIRY_WARN_DAYS - display only.
+                'leg_expiry': self.leg_expiry(pair),
                 'errors': self.errors.get(key) or [],
                 # The rows the ladder draws come from HERE, so the Work
                 # column, the click that places an order and the price
@@ -2913,6 +4607,13 @@ class Coordinator:
         with open(tmp, 'w', encoding='utf-8') as f:
             json.dump(payload, f, default=str)
         atomicfile.replace(tmp, self.status_path)
+        try:
+            self.tape.write(self.chart_path, self.clock(),
+                            keys=list(self.config.pairs))
+        except Exception as e:
+            # The chart is a reading. A failure leaves the last file
+            # standing and never stops the screen being published.
+            logging.warning('could not write the chart file: %s', e)
 
     def serve_commands(self):
         """Drain clicks on their OWN thread, far faster than the poll.

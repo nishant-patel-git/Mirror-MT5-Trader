@@ -28,6 +28,9 @@
   </svg>
   <span class="brand-name">NEXUS</span>
   <span class="brand-note">spread terminal</span>
+  <!-- When to expect the market to move: each big centre's open, and
+       New York's settlement. Filled by sessions.js; display only. -->
+  <span id="mkt-strip"></span>
   <!-- The padlock, in the one place that is always on screen. TT puts
        it in the corner of the workspace for the same reason: a lock
        you have to go and find is a lock nobody uses on the way out.
@@ -71,7 +74,7 @@
     <span id="link-badge" class="link unknown" title="Both accounts, and whether quotes are arriving">checking…</span>
     <button id="sound-toggle" class="tab" title="A blip when an order is placed, two rising notes when one fills, a low note when one is cancelled">Sound: on</button>
     <button id="keys-toggle" class="tab" title="Turn the one-key shortcuts (B, S, F, X…) off or on">Keys: on</button>
-    <button id="tidy" class="tab" title="Put every window back in a row">Tidy</button>
+    <button id="tidy" class="tab" title="Tile every window edge to edge, filling the screen: ladders on the left, the Algo windows with the Trading Monitor under them, charts and calculators down the right (a second column rather than squeezed flat). With every ladder compact: one column per pair, the ladder on top and its Algo window under it. Wider than the screen, the desk scrolls sideways. Windows dragged near another snap to its edge. Shift-click: back in a plain row.">Tidy</button>
     <button id="open-settings" class="tab" title="Accounts, pairs and connection">Exchanges</button>
     <span id="loop-stat" class="stat" title="The coordinator's achieved loop interval, and how old this snapshot is">—</span>
     <button id="help" class="tab" title="Keyboard shortcuts (?)">?</button>
@@ -149,7 +152,7 @@
         anything is still working</td></tr>
       <tr><th>Drag</th><td>move a window by its title bar — it stays
         where you put it, and comes back there after a reload.
-        <b>Tidy</b> in the taskbar puts them all back in a row</td></tr>
+        <b>Tidy</b> in the taskbar tiles them edge to edge; Shift-click Tidy puts them back in a row</td></tr>
     </table>
     <p class="fine">In MARKET mode a click and B/S/F cross both accounts
     immediately — no confirmation, by design. Turn on “confirm market
@@ -221,10 +224,102 @@
   </section>
 </template>
 
+<!-- The pair's chart: the Algo's z with its entry and stop lines, and
+     the spread, over time. Opened and closed from the Chart button on
+     the ladder's title bar. Reads only. -->
+<template id="chart-template">
+  <section class="window chartwin">
+    <div class="titlebar">
+      <span class="swatch"></span>
+      <span class="title cw-pair"></span>
+      <span class="winbtns"><button class="winbtn close" title="Close the chart">&times;</button></span>
+    </div>
+    <div class="cw-body">
+      <div class="cw-bar">
+        <span class="cw-tfs" title="Candle size. 15m is the Algo&#8217;s own candle when its timeframe is 15 minutes.">
+          <button type="button" data-tf="15">15m</button><button type="button" data-tf="60">1h</button><button type="button" data-tf="240">4h</button>
+        </span>
+        <span class="cw-size hint"></span>
+        <!-- Zoom and pan: the wheel over a chart zooms, a drag scrolls
+             back in time, a double-click returns to the latest. -->
+        <span class="cw-zoom" title="Zoom: the mouse wheel over a chart, or these. Drag a chart to scroll back in time; double-click it to come back to now.">
+          <button type="button" class="cw-zoom-in" title="Zoom in: fewer candles">+</button><button type="button" class="cw-zoom-out" title="Zoom out: more candles">&minus;</button><button type="button" class="cw-zoom-reset" title="Back to now, at the normal zoom">&#8634;</button>
+        </span>
+        <button type="button" class="cw-vp-toggle" title="Volume profile on the Spread chart: MT5&#8217;s TICK volume of both legs (how many price changes they had - activity, not contracts or money) at each spread price, over the candles shown. The darkest bar is where there was most (POC).">VP</button>
+        <span class="cw-now"></span>
+      </div>
+      <div class="cw-card">
+        <div class="cw-head">Z-Score
+          <span class="cw-key"><b class="k-candle up"></b><b class="k-candle down"></b>z <i class="k-up"></i>+entry <i class="k-down"></i>&minus;entry <span class="cw-key-stop"><i class="k-stop"></i>&plusmn;stop</span></span>
+        </div>
+        <div class="cw-plot cw-z"></div>
+      </div>
+      <div class="cw-card">
+        <div class="cw-head">Spread
+          <span class="cw-key"><i class="k-mean"></i>mean <i class="k-up"></i><i class="k-down"></i>&plusmn;entry</span>
+          <span class="cw-badges"><span class="cw-badge cw-min">Min: &mdash;</span><span class="cw-badge cw-max">Max: &mdash;</span></span>
+        </div>
+        <div class="cw-plot cw-spread"></div>
+      </div>
+      <div class="cw-note hint"></div>
+    </div>
+  </section>
+</template>
+
 <!-- The Algo, one window per ladder while it is on: SIGNAL & POSITION,
      STATISTICS, FILTERS. Filled from the engine's Algo block on every
      poll; nothing in it trades — the switch is on the ladder's title
      bar, and closing this window turns the Algo off. -->
+<!-- THE POSITION CALCULATOR, one per ladder: capital at risk for a
+     size, a stop and a target, at MT5's own margin for one spread and
+     this ladder's commission. Filled from the ladder's live prices, k
+     and lots; every input can be typed over. It works things out only -
+     nothing here sends an order. -->
+<template id="calc-template">
+  <section class="window calcwin">
+    <div class="titlebar">
+      <span class="swatch"></span>
+      <span class="title pc-pair"></span>
+      <span class="winbtns"><button class="winbtn close" title="Close the calculator">&times;</button></span>
+    </div>
+    <div class="pc-body">
+      <div class="pc-form">
+        <label title="Long: buy the spread, it wins when the spread rises. Short: sell it, it wins when the spread falls.">
+          <span>Side</span>
+          <select class="pc-side"><option value="BUY">Long (buy)</option><option value="SELL">Short (sell)</option></select></label>
+        <label title="How the size is given: in Qty (spreads, the ladder&#8217;s lots per Qty), as the TOTAL margin MT5 says both accounts tie up, or as the total value of both legs.">
+          <span>Size by</span>
+          <select class="pc-size-by"><option value="QTY">Qty</option><option value="MARGIN">Total margin $</option><option value="NOTIONAL">Position $</option></select></label>
+        <label><span class="pc-size-label">Qty</span>
+          <input class="pc-size" type="number" min="0" step="any"></label>
+        <label title="The spread the trade is entered at. Blank: the price now - the ask for a long, the bid for a short.">
+          <span>Entry</span>
+          <input class="pc-entry" type="number" step="any" placeholder="now"></label>
+        <label title="The spread level the stop is at.">
+          <span>Stop loss</span>
+          <input class="pc-sl" type="number" step="any" placeholder="level"></label>
+        <label title="The spread level the target is at.">
+          <span>Take profit</span>
+          <input class="pc-tp" type="number" step="any" placeholder="level"></label>
+        <label title="Commission for ONE spread&#8217;s round turn, both legs, both ends. Blank: this ladder&#8217;s own.">
+          <span>Commission / Qty $</span>
+          <input class="pc-comm" type="number" min="0" step="any" placeholder="ladder"></label>
+        <label title="The capital the risk is measured against. Blank: the equity of both accounts now.">
+          <span>Capital $</span>
+          <input class="pc-capital" type="number" min="0" step="any" placeholder="equity"></label>
+        <label title="The most of the capital one trade may lose at its stop, commission in: the calculator gives the size that risks exactly this.">
+          <span>Risk per trade %</span>
+          <input class="pc-risk" type="number" min="0" step="0.1" value="1"></label>
+        <label title="A move of leg B against leg A, in %, for the stress line: what the hedge loses if the two legs come apart that far.">
+          <span>Stress move %</span>
+          <input class="pc-stress" type="number" min="0" step="0.5" value="2"></label>
+      </div>
+      <div class="pc-out"></div>
+      <div class="pc-note hint">A calculation only &mdash; nothing here sends an order. k, lots, MT5&#8217;s margin and the commission are this ladder&#8217;s, live; type over any of them. No stop-out estimate: each leg&#8217;s account stops out on its own.</div>
+    </div>
+  </section>
+</template>
+
 <template id="algo-template">
   <section class="window algowin">
     <div class="titlebar">
@@ -234,6 +329,10 @@
       <span class="winbtns"><button class="winbtn aw-cog" title="This ladder&#8217;s Algo settings">&#9881;</button><button class="winbtn close" title="Close — and turn the Algo off for this ladder">&times;</button></span>
     </div>
     <div class="aw-body">
+      <!-- Which account, at which broker, each leg is on: two accounts
+           is the whole architecture, and which is which should not be
+           looked up elsewhere. -->
+      <div class="aw-legs"></div>
       <div class="aw-section aw-signal"></div>
       <div class="aw-section aw-stats"></div>
       <div class="aw-section aw-filters"></div>
@@ -273,7 +372,9 @@
           <button type="button" data-algo="ALGO_LIVE" class="live">LIVE — it trades</button>
         </span>
       </span>
-      <span class="winbtns"><button class="winbtn ladder-cog" title="This ladder's own settings — mode, exit costs, carry, Algo">&#9881;</button><button class="winbtn close" title="Close this ladder">&times;</button></span>
+      <button type="button" class="chart-btn" title="Open or close this ladder&#8217;s chart: the Algo&#8217;s z with its entry and stop lines, and the spread">Chart</button>
+      <button type="button" class="calc-btn" title="Open or close this ladder&#8217;s position calculator: capital at risk for a size, a stop and a target, at MT5&#8217;s margin and this ladder&#8217;s commission">Calc</button>
+      <span class="winbtns"><button class="winbtn compact-btn" title="Compact: fold away the price ladder and the order rail - the spread figures stay on top, and each leg&#8217;s bid / ask, the position and its P&amp;L below. Click again to bring the ladder back (it is the same ladder: nothing about a click changes).">&#9644;</button><button class="winbtn ladder-cog" title="This ladder's own settings — mode, exit costs, carry, Algo">&#9881;</button><button class="winbtn close" title="Close this ladder">&times;</button></span>
     </div>
     <div class="quotestrip">
       <span class="netchg">—</span>
@@ -287,10 +388,10 @@
       </div>
       <span class="ours" title="Where the two terminals publish session figures, H/L/O are the LEGS' own — B − β × A, the same convention as every other price here. Where they do not, they are our own mid series since this process started, and this badge says so.">ours</span>
     </div>
-    <!-- Algo or Manual, never both: while this ladder's Algo is LIVE
-         the order controls are off, and the ladder SAYS so rather
-         than letting a click fail afterwards. -->
-    <div class="algo-lock" hidden>ALGO LIVE — manual orders are off on this ladder. CLOSE ALL and Close @ LMT still close. Turn the Algo off in the title bar to trade by hand.</div>
+    <!-- While this ladder's Algo is LIVE the ladder still trades by
+         hand, beside it; the strip says what a click can and cannot
+         close. -->
+    <div class="algo-lock" hidden>ALGO LIVE — you can trade by hand beside it. Your clicks never close the Algo's trade; CLOSE ALL and Close @ LMT close both.</div>
     <div class="body">
       <div class="rail">
         <!-- Which two accounts this ladder is routed across, with their
@@ -348,6 +449,17 @@
         </div>
         <!-- One box per side, each labelled and tinted with the side
              it sends. The keypad sets both; type in one to differ. -->
+        <!-- WHAT THE QTY IS IN. Spreads, as it always was, or MONEY: the
+             margin the trade ties up, or its notional value. Money is
+             turned into spreads at the click, from MT5's own figures,
+             rounded down - and refused, never guessed, when it cannot
+             be. The order itself is sent in spreads, as before. -->
+        <label class="inline-field qty-unit-row" title="What the Qty boxes and the keypad are in. Spreads: 1 = this ladder's Lots A / Lots B. $ margin: the total margin both legs tie up, as the MT5 terminals price it for that direction. $ notional: both legs' lots x contract size x price. Money is turned into spreads when you click, rounded down."><span>Qty in</span>
+          <select class="qty-unit">
+            <option value="spreads">spreads</option>
+            <option value="margin">$ margin</option>
+            <option value="notional">$ notional</option>
+          </select></label>
         <label class="inline-field qty-row"><span class="qty-buy">Qty BUY</span>
           <input class="armed qty-box buy" type="number" min="0.01" step="0.01"
                  title="The size a BUY sends. The keypad sets both sides; type here to buy a different size from the one you sell."></label>
@@ -500,6 +612,10 @@
             <input class="ls-stale" type="number" min="0" step="1"
                    placeholder="default"
                    title="How long EITHER leg of this pair may go unchanged before the spread is called stale and orders are withheld. Blank uses the desk-wide setting. Raise it for an instrument that is simply quiet — a dated future trading a few times a minute is not a dead feed. 0 turns the guard off for this pair, which also stops it catching a leg that has genuinely STOPPED."></label>
+          <label class="lsf"><span>Max positions</span>
+            <input class="ls-maxpos" type="number" min="0" step="1"
+                   placeholder="2"
+                   title="The most positions this ladder may hold at once, counting a working order that would OPEN one. A click that would go over it is refused, in words; a CLOSE is never refused. Blank is 2. 0 turns the limit off. The LIVE Algo holds one trade and is not counted here."></label>
           <label class="lsf"><span>Slippage allowance</span>
             <input class="ls-slip" type="number" min="0" step="0.01" placeholder="default"></label>
           <label class="lsf"><span>Nights held</span>
@@ -551,7 +667,7 @@
         <div class="ls-group">
           <h4>Algo <small class="ls-algo-state"></small></h4>
           <label class="lsf"
-                 title="Turn this ladder&#8217;s Algo on or off. Signals: it signals entries and watches YOUR position&#8217;s TP and SL, with an alert and a chime; it sends nothing and you trade on the ladder. LIVE: it trades this ladder by its rules, and manual orders on it are off. Fair spread: no Algo, the carry reading only.">
+                 title="Turn this ladder&#8217;s Algo on or off. Signals: it signals entries and watches YOUR position&#8217;s TP and SL, with an alert and a chime; it sends nothing and you trade on the ladder. LIVE: it trades this ladder by its rules; you can still trade by hand beside it, and it manages only its own trades. Fair spread: no Algo, the carry reading only.">
             <span>Algo</span>
             <select class="ls-algo">
               <option value="NONE">Off</option>
@@ -601,19 +717,43 @@
           <label class="lsf" title="No new entry signal for this long after an exit signal or a close.">
             <span>Cooldown (min)</span>
             <input class="ls-az-cooldown" type="number" min="0" step="1"></label>
-          <label class="lsf" title="No entry until the Algo has watched this many minutes of LIVE prices since it was turned on — even when MT5's history fills the band at once. Time with no price does not count. Dry run counts: warm up in Dry run, then switch to LIVE. 0 = off.">
+          <label class="lsf" title="No entry until the Algo has watched this many minutes of LIVE prices since it was turned on — even when MT5's history fills the band at once. Time with no price does not count. Signals counts: warm up in Signals, then switch to LIVE. 0 = off.">
             <span>Warm-up (min)</span>
             <input class="ls-az-warmup" type="number" min="0" step="1"></label>
           <label class="lsf check-row" title="Also signal EXIT if the spread runs against the position to this |z|.">
             <span>Z-stop at</span>
             <input type="checkbox" class="ls-az-stop-on">
             <input class="ls-az-stop" type="number" min="0" step="0.1"></label>
-          <label class="lsf check-row" title="Also signal EXIT when z crosses back through 0 while the position is at or above break-even after costs.">
+          <label class="lsf check-row" title="Also signal EXIT when z crosses back through 0 while the position is at or above break-even after costs. ON for a new ladder; a ladder set up before it was the default keeps the OFF it had.">
             <span>Back to mean</span>
             <input type="checkbox" class="ls-az-revert-on"></label>
           <label class="lsf" title="One Algo trade, in spreads: 1 = this ladder&#8217;s Leg A lots / Leg B lots. Its own number — the keypad does not change it.">
             <span>Algo qty</span>
             <input class="ls-az-qty" type="number" min="0.01" step="0.01"></label>
+          <label class="lsf" title="Size the Algo by MONEY instead: the total margin one Algo trade may tie up, both legs, as the MT5 terminals price it. The spreads are worked out from it on every poll, rounded down so a trade never ties up more; the entry waits while MT5 has not priced the margin. 0 = off: the Algo trades Algo qty.">
+            <span>Algo margin $</span>
+            <input class="ls-az-margin" type="number" min="0" step="100"
+                   placeholder="0 = off"></label>
+          <label class="lsf check-row" title="ADD one more trade on the same side while the Algo&#8217;s trade is on (off by default): taken on the normal entry signal (with re-entry: armed at the entry z, entered coming back inside the band) - never into the spike itself - with every entry gate, only once the spread has GONE this many sigma past the entry, and only at a price no worse than that entry. MARKET both legs, as the trade. In LIVE the trade and its add are ONE averaged position: one break-even, target and stop, and they come off together, each fill by its own tickets.">
+            <span>Add at &sigma; past</span>
+            <input type="checkbox" class="ls-az-add-on">
+            <input class="ls-az-add-sigma" type="number" min="0.1" step="0.1"></label>
+          <label class="lsf" title="The most adds to one trade. 1: never more than two Algo positions on the ladder. The ladder&#8217;s Max positions holds an add too.">
+            <span>Most adds</span>
+            <input class="ls-az-max-adds" type="number" min="0" step="1"></label>
+          <label class="lsf" title="How big an ADD is. Same as trade: whatever sizes the Algo trade (Algo qty, or Algo margin $). Qty: the Add qty below. Total margin: the margin one add may tie up, both legs, as the MT5 terminals price it - worked out into spreads on every poll, rounded down; the add waits while MT5 has not priced it.">
+            <span>Add size by</span>
+            <select class="ls-az-add-size-by">
+              <option value="SAME">Same as trade</option>
+              <option value="QTY">Qty</option>
+              <option value="MARGIN">Total margin $</option>
+            </select></label>
+          <label class="lsf" title="With Add size by = Qty: one add, in spreads.">
+            <span>Add qty</span>
+            <input class="ls-az-add-qty" type="number" min="0" step="0.01"></label>
+          <label class="lsf" title="With Add size by = Total margin: the margin ONE add may tie up, both legs together, as MT5 prices it.">
+            <span>Add margin $</span>
+            <input class="ls-az-add-margin" type="number" min="0" step="100"></label>
           <label class="lsf" title="Entries stop for the rest of the day after this many Algo trades. 0 = no limit.">
             <span>Max trades/day</span>
             <input class="ls-az-maxtrades" type="number" min="0" step="1"></label>
@@ -640,6 +780,33 @@
           <label class="lsf" title="How far back the trend filter measures the middle's move, in minutes.">
             <span>Trend lookback (min)</span>
             <input class="ls-az-trend-look" type="number" min="15" step="15"></label>
+          <label class="lsf check-row" title="Calm market: no new trade, on either side, while the two legs' price ratio has moved this many % or more over the lookback - a pair re-rating on news is not mean-reverting. Read off MT5's 1-hour bars of both legs every 15 minutes; until it is measured, no entry. Exits are never held back.">
+            <span>Calm filter (%)</span>
+            <input type="checkbox" class="ls-az-calm-on">
+            <input class="ls-az-calm" type="number" min="0.1" step="0.1"></label>
+          <label class="lsf" title="How far back the calm filter measures the legs' ratio move, in days (at most 30).">
+            <span>Calm lookback (days)</span>
+            <input class="ls-az-calm-days" type="number" min="1" max="30" step="1"></label>
+          <label class="lsf check-row" title="Cointegration gate: over the lookback's 15-minute closes of the spread (MT5 history), an ADF test asks whether it really comes back to its mean (t below this: -2.86 is 95 % confidence) and how fast (the half-life below). Always measured and shown on the Coint chip. Ticked, it BLOCKS new entries on either side while the test fails or is not measured yet; unticked, it only shows. Exits are never held back.">
+            <span>Coint block (t)</span>
+            <input type="checkbox" class="ls-az-coint-on">
+            <input class="ls-az-coint-adf" type="number" max="-0.5" step="0.01"></label>
+          <label class="lsf" title="The cointegration gate passes only when the spread's half-life - how long it takes to close half a gap to its mean - is at most this many hours.">
+            <span>Coint max HL (h)</span>
+            <input class="ls-az-coint-hl" type="number" min="1" step="1"></label>
+          <label class="lsf" title="How far back the cointegration gate tests the spread, in days (at most 30).">
+            <span>Coint days</span>
+            <input class="ls-az-coint-days" type="number" min="1" max="30" step="1"></label>
+          <label class="lsf check-row" title="Correlation break: no new trade, on either side, while the two legs stop moving together - their daily moves over the recent days correlate under this floor, or fall more than the drop below the pair&#8217;s own normal (60 days of daily closes). A spread whose legs have come apart is not a hedge. Read off both legs&#8217; MT5 daily bars; until it is measured, no entry. Exits are never held back.">
+            <span>Corr. break floor</span>
+            <input type="checkbox" class="ls-az-corr-on">
+            <input class="ls-az-corr-min" type="number" min="-1" max="1" step="0.05"></label>
+          <label class="lsf" title="Correlation break: pause when the recent correlation of the legs is this much below its normal (whole window). 0 = only the floor.">
+            <span>Corr. max drop</span>
+            <input class="ls-az-corr-drop" type="number" min="0" max="2" step="0.05"></label>
+          <label class="lsf" title="Correlation break: how many recent days of the legs&#8217; daily moves are compared with the normal (5 to 60).">
+            <span>Corr. recent (days)</span>
+            <input class="ls-az-corr-days" type="number" min="5" max="60" step="1"></label>
           <label class="lsf" title="No entry when the spread reverts faster than this (minutes) — noise. 0 = off.">
             <span>Half-life min (min)</span>
             <input class="ls-az-hl-min" type="number" min="0" step="1"></label>
@@ -654,17 +821,19 @@
                same distance on a quiet day and a wild one; an ATR stop
                sizes itself to the market. Measured from break-even and
                frozen when the trade opens, either way. -->
-          <label class="lsf" title="How the stop loss is sized. % of margin: the SL % margin above. ATR: a multiple of the spread's average true range (close to close, on the Algo's candles) - wider when the spread is busy, tighter when it is quiet. Frozen when the trade opens.">
+          <label class="lsf" title="How the stop loss is sized. % of margin: the SL % margin above. ATR: a multiple of the spread's average true range (close to close, on the Algo's candles) - wider when the spread is busy, tighter when it is quiet. VOL: a multiple of the spread's DAILY sigma (from both legs' MT5 daily bars) - sized to how far it really moves in a day; no entry until it is measured. Frozen when the trade opens.">
             <span>Stop sized by</span>
             <select class="ls-az-stop-mode">
               <option value="MARGIN">% of margin</option>
               <option value="ATR">ATR</option>
+              <option value="VOL">VOL (daily &#963;)</option>
             </select></label>
-          <label class="lsf" title="How the take-profit is sized. % of margin: this ladder's TP % of margin. ATR: a multiple of the spread's ATR. Frozen when the trade opens.">
+          <label class="lsf" title="How the take-profit is sized. % of margin: this ladder's TP % of margin. ATR: a multiple of the spread's ATR. VOL: a multiple of its daily sigma. Frozen when the trade opens.">
             <span>Target sized by</span>
             <select class="ls-az-target-mode">
               <option value="MARGIN">% of margin</option>
               <option value="ATR">ATR</option>
+              <option value="VOL">VOL (daily &#963;)</option>
             </select></label>
           <label class="lsf" title="How many candles the ATR averages over - 14 is the usual, 21 is slower and steadier. The Algo takes no entry in ATR mode until it has this many closed candles plus one.">
             <span>ATR period (candles)</span>
@@ -675,18 +844,30 @@
           <label class="lsf" title="Take-profit = break-even plus this many ATRs (ATR mode).">
             <span>Target x ATR</span>
             <input class="ls-az-atr-target" type="number" min="0.1" step="0.1"></label>
+          <label class="lsf" title="Stop loss = break-even less this many DAILY sigmas of the spread (VOL mode). 2.5 is a wide start: a normal day does not reach it.">
+            <span>Stop x daily &#963;</span>
+            <input class="ls-az-vol-stop" type="number" min="0.1" step="0.1"></label>
+          <label class="lsf" title="Take-profit = break-even plus this many DAILY sigmas of the spread (VOL mode).">
+            <span>Target x daily &#963;</span>
+            <input class="ls-az-vol-target" type="number" min="0.1" step="0.1"></label>
+          <label class="lsf check-row" title="No stop on a shut market's quote: a STOP (stop loss, z-stop) is not taken while this ladder's own hours say closed or in its break AND a leg's quote has stopped moving (the stale limit) - a frozen quote is not a price, and MT5 refuses the close there (10018 Market closed). The breach is held and said; it is judged again on the first live quote. A ladder with no hours of its own, or a quote still ticking, is never held. Targets, kills, flattens and manual closes are never held.">
+            <span>Hold stop while shut</span>
+            <input type="checkbox" class="ls-az-stop-shut"></label>
+          <label class="lsf" title="A stop must be breached on this many CONSECUTIVE fresh quotes before it fires; a breach that comes back in between is forgotten. 1 = the first quote (as always). Raising it DELAYS every stop by that many quotes - in a fast market that is money. Targets never wait.">
+            <span>Stop confirm (quotes)</span>
+            <input class="ls-az-stop-confirm" type="number" min="1" max="20" step="1"></label>
           <!-- EACH SIDE'S OWN EXITS. Blank is the ladder's own value
                above; a trade keeps the levels it was given when it
                opened. -->
           <div class="lsf-side-note hint">Per side - H to L | L to H. Blank uses the value above.</div>
           <label class="lsf side-pair" title="Stop sized by for H to L (left) and L to H (right). Blank = the ladder&#39;s own.">
             <span>SL by</span>
-            <select class="ls-az-stop-mode-sell" title="blank = the ladder&#39;s own"><option value="">same</option><option value="MARGIN">%</option><option value="ATR">ATR</option></select>
-            <select class="ls-az-stop-mode-buy" title="blank = the ladder&#39;s own"><option value="">same</option><option value="MARGIN">%</option><option value="ATR">ATR</option></select></label>
+            <select class="ls-az-stop-mode-sell" title="blank = the ladder&#39;s own"><option value="">same</option><option value="MARGIN">%</option><option value="ATR">ATR</option><option value="VOL">VOL</option></select>
+            <select class="ls-az-stop-mode-buy" title="blank = the ladder&#39;s own"><option value="">same</option><option value="MARGIN">%</option><option value="ATR">ATR</option><option value="VOL">VOL</option></select></label>
           <label class="lsf side-pair" title="Target sized by for H to L (left) and L to H (right). Blank = the ladder&#39;s own.">
             <span>TP by</span>
-            <select class="ls-az-target-mode-sell" title="blank = the ladder&#39;s own"><option value="">same</option><option value="MARGIN">%</option><option value="ATR">ATR</option></select>
-            <select class="ls-az-target-mode-buy" title="blank = the ladder&#39;s own"><option value="">same</option><option value="MARGIN">%</option><option value="ATR">ATR</option></select></label>
+            <select class="ls-az-target-mode-sell" title="blank = the ladder&#39;s own"><option value="">same</option><option value="MARGIN">%</option><option value="ATR">ATR</option><option value="VOL">VOL</option></select>
+            <select class="ls-az-target-mode-buy" title="blank = the ladder&#39;s own"><option value="">same</option><option value="MARGIN">%</option><option value="ATR">ATR</option><option value="VOL">VOL</option></select></label>
           <label class="lsf side-pair" title="SL % margin for H to L (left) and L to H (right). Blank = the ladder&#39;s own.">
             <span>SL %</span>
             <input class="ls-az-sl-sell" type="number" min="0" step="0.1" placeholder="H to L">
@@ -703,6 +884,14 @@
             <span>TP ATR</span>
             <input class="ls-az-atr-target-sell" type="number" min="0" step="0.1" placeholder="H to L">
             <input class="ls-az-atr-target-buy" type="number" min="0" step="0.1" placeholder="L to H"></label>
+          <label class="lsf side-pair" title="Stop x daily sigma for H to L (left) and L to H (right). Blank = the ladder&#39;s own.">
+            <span>SL &#963;</span>
+            <input class="ls-az-vol-stop-sell" type="number" min="0" step="0.1" placeholder="H to L">
+            <input class="ls-az-vol-stop-buy" type="number" min="0" step="0.1" placeholder="L to H"></label>
+          <label class="lsf side-pair" title="Target x daily sigma for H to L (left) and L to H (right). Blank = the ladder&#39;s own.">
+            <span>TP &#963;</span>
+            <input class="ls-az-vol-target-sell" type="number" min="0" step="0.1" placeholder="H to L">
+            <input class="ls-az-vol-target-buy" type="number" min="0" step="0.1" placeholder="L to H"></label>
           <label class="lsf check-row" title="While a position is on: a bar from the stop loss to the take-profit, with the entry marked and the closing price on it.">
             <span>Progress bar</span>
             <input type="checkbox" class="ls-az-progress"></label>
@@ -733,6 +922,8 @@
            moving is one leg that is not moving, and this says which. -->
       <span class="legs" title="Each leg's own bid/ask and how long since it last changed">—</span>
       <span class="pos">flat</span>
+      <!-- WHO holds what: the Algo's position and the trader's, tagged. -->
+      <span class="owners" hidden></span>
       <span class="pnl">—</span>
       <span class="clip" title="One spread, in leg lots, and the dollars per 1.00 of spread">—</span>
       <span class="errors"></span>
@@ -740,7 +931,14 @@
   </section>
 </template>
 
+<!-- Market sessions: a 24-hour timeline, opened from the top bar. -->
+<div id="mkt-panel" hidden>
+  <div class="mkt-title">Market sessions <button type="button"
+       class="mkt-close" aria-label="Close">&times;</button></div>
+  <div class="mkt-body"></div>
+</div>
 <script src="{{ url_for('static', filename='app.js') }}?v={{ asset_version }}"></script>
 <script src="{{ url_for('static', filename='settings.js') }}?v={{ asset_version }}"></script>
+<script src="{{ url_for('static', filename='sessions.js') }}?v={{ asset_version }}"></script>
 </body>
 </html>

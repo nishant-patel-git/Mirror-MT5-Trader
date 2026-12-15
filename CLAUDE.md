@@ -28,17 +28,39 @@ from.
   never touches a position it cannot explain.
 - **Automatic orders come ONLY from a ladder's Algo in LIVE.** LIVE is
   per ladder, confirmed every time it is switched on, and OFF after
-  every restart; Signals (DRY_RUN) signals and sends nothing - the trader trades. While a ladder is
-  LIVE it takes NO new manual orders (closes still work), and LIVE is
-  refused on a ladder holding a manual position or a working order.
+  every restart; Signals (DRY_RUN) signals and sends nothing - the trader trades. A ladder whose
+  Algo is LIVE still takes manual orders from the screen, through the
+  same click path as with the Algo off, and LIVE may be switched on
+  beside manual positions and working orders. Each position is tagged
+  ALGO or MANUAL, the tag is persisted and recovered, and anything not
+  tagged ALGO (an unknown owner included) is the trader's: the Algo
+  adopts, exits, stops, adds to, averages and counts ONLY its own, and
+  a manual opposite click never closes an ALGO position (its Flatten,
+  Close @ LMT and CLOSE ALL do). From Telegram a LIVE ladder still
+  takes no order.
   The Algo trades through the same executor a click uses: MARKET both
   legs in, closes by TICKET. It never enters while it is collecting
   candles, or past a filter it has switched on (edge, regime,
   probability, half-life) — and a filter it cannot price BLOCKS. `algo.py`, `bands.py`, `algofilters.py`,
-  `algodesk.py`, `backtest.py` and `analysis.py` decide and must not reach an order; `algoexec.py` is the one module
+  `algodesk.py`, `backtest.py`, `analysis.py` and `shadow.py` (the Algo's own code, run for the signal journal) decide and must not reach an order; `algoexec.py` is the one module
   that sends, and only via the coordinator — `tests/test_algo.py`
   fails the build otherwise. Nothing else places, modifies or cancels
   an order by itself.
+
+- **Telegram is a remote desk, not a trader.** `telegram.py` goes
+  through the web app's own routes; only ids in
+  `TELEGRAM_ALLOWED_USERS` get an answer; every action is confirmed
+  (LIVE twice); it may send `set_algo`, `set_pair`, `flatten_pair`,
+  `kill`, `cancel_order`, `cancel_where` and a RESTING working order
+  (`click`), and nothing else. Every click it sends is marked
+  `rest_only` at `WebDesk.command`, and the engine refuses a level at or
+  through the market on its own live price - nothing from the phone
+  fills at once; no market order, no close-at-limit. From the phone it
+  is ONE POSITION AT A TIME: flat, one opening working order; a
+  position on, only a closing order (opposite side, no more than the
+  position not yet covered) - never an add, never a flip. The screen
+  keeps the ladder's freedom. The token lives
+  in `.env` and no URL carrying it is ever logged.
 
 ## Conventions that are easy to lose in a refactor
 
@@ -52,6 +74,13 @@ from.
   prices read again before it is sent (`RECHECK_TAKE_PROFIT`) - a
   target is an opportunity, not a risk, and the stop stands meanwhile.
   Stops, the cutoff, kills and manual closes are never re-checked.
+  One more, on the Algo's STOPS only (stop loss, z-stop): with
+  `stop_shut_hold` (on) a stop is not judged on a SHUT market's quote -
+  the ladder's own hours say closed or in its break AND a leg's quote
+  is stale - and is judged again on the first live quote; with
+  `stop_confirm_quotes` above 1 (default 1) it waits for that many fresh
+  quotes. Both are said on the panel ("Stop held"). Neither touches a
+  target's alternatives, the cutoff, a kill, a flatten or a manual close.
 - A refusal carries the broker's own words (`10027 AutoTrading disabled
   by client`), never "check the log".
 - `mt5trader/broker.py` is the only module allowed to import

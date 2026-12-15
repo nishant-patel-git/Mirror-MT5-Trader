@@ -12,6 +12,7 @@ so Chrome refused to submit and fired no event at all.
 """
 
 import json
+import math
 import re
 import os
 import threading
@@ -121,6 +122,9 @@ class Publisher:
         self.broker_pendings = None
         #: Any other field for the pair's row, as the engine sends it.
         self.pair_extra = {}
+        #: Fields the terminals report about each account (login,
+        #: server, company), merged into the snapshot's accounts.
+        self.accounts_extra = {}
         #: Which leg LIMIT mode rests its real pending on. The other
         #: leg is crossed at market when it fills, and a broker window
         #: showing nothing on that leg is the mode, not a fault.
@@ -150,6 +154,11 @@ class Publisher:
             payload['at'] = at
         for row in payload['pairs'].values():
             row.update(self.pair_extra)
+        for name, extra in self.accounts_extra.items():
+            if extra is None:
+                payload['accounts'].pop(name, None)
+            else:
+                payload['accounts'].setdefault(name, {}).update(extra)
         # A tmp name of its OWN. The timer thread and the test publish
         # at the same moment often enough to matter: sharing one tmp
         # file, the slower writer's file is gone before it renames it,
@@ -315,9 +324,53 @@ def chromium_path():
     None lets Playwright find its own.
     """
     root = Path(os.environ.get('PLAYWRIGHT_BROWSERS_PATH', '/opt/pw-browsers'))
-    for candidate in sorted(root.glob('chromium-*/chrome-linux/chrome')):
-        return str(candidate)
+    # Both layouts: newer builds unpack to `chrome-linux64`. Looking for
+    # the old name alone found nothing on such a box, Playwright went
+    # for a build it did not have, and every browser test SKIPPED - 220
+    # of them, reported as a green run.
+    for layout in ('chrome-linux', 'chrome-linux64'):
+        for candidate in sorted(root.glob(f'chromium-*/{layout}/chrome')):
+            return str(candidate)
     return None
+
+
+def test_the_browser_is_found_in_either_layout(tmp_path, monkeypatch):
+    """A Chromium unpacked to `chrome-linux64` is found as well as one in
+    `chrome-linux`. The control: a folder with neither finds nothing, so
+    Playwright is left to look for its own."""
+    monkeypatch.setenv('PLAYWRIGHT_BROWSERS_PATH', str(tmp_path))
+    assert chromium_path() is None
+    new = tmp_path / 'chromium-1243' / 'chrome-linux64' / 'chrome'
+    new.parent.mkdir(parents=True)
+    new.write_text('')
+    assert chromium_path() == str(new)
+    old = tmp_path / 'chromium-1100' / 'chrome-linux' / 'chrome'
+    old.parent.mkdir(parents=True)
+    old.write_text('')
+    assert chromium_path() == str(old)          # the old layout, as before
+
+
+#: The market-session pop-ups ("London opens in 7m - expect volatility")
+#: are real, and they fire on the WALL CLOCK. A run that lands within ten
+#: minutes of an open had one appear first, and every test that reads
+#: "the toast" read that instead of its own - then skipped its clean-up,
+#: and broke the test after it too (CI, 07:53 UTC). So each page starts
+#: with them counted as already said, the way the app remembers them
+#: itself, and the session tests switch that off while they stand the
+#: clock where they want it.
+QUIET_MARKET_ALERTS = """
+(() => {
+    window.__quietMarketAlerts = true;
+    const realGet = Storage.prototype.getItem;
+    Storage.prototype.getItem = function (key) {
+        if (window.__quietMarketAlerts && typeof key === 'string' &&
+                key.indexOf('mkt:') === 0) {
+            return '1';
+        }
+        return realGet.call(this, key);
+    };
+})();
+"""
 
 
 @pytest.fixture(scope='module')
@@ -339,6 +392,7 @@ def page(server):
         page.on('pageerror', lambda error: errors.append(str(error)))
         page.on('console', lambda message: errors.append(message.text)
                 if message.type == 'error' else None)
+        page.add_init_script(QUIET_MARKET_ALERTS)
         page.goto(url)
         page.wait_for_selector('.ladder .grid tbody tr')
         page.errors = errors
@@ -652,7 +706,11 @@ def test_a_desk_that_wants_the_extra_gesture_can_have_it(page):
     """The control: CONFIRM_MARKET_CLICKS turns the one click back into
     a confirmed one — through OUR modal, never a native dialog."""
     page.paths['publisher'].confirm = True
-    page.wait_for_timeout(400)
+    # Until the screen HAS it: one poll at a time, at most every 300 ms
+    # and longer behind a slow redraw, so a fixed wait is a race.
+    page.wait_for_function(
+        "() => window.MT5Trader.state.snapshot.confirm_market_clicks === true",
+        timeout=WAIT)
 
     before = command_count(page)
     page.locator('.ladder .grid tbody tr td.bid').nth(6).click()
@@ -952,6 +1010,59 @@ def test_the_exchanges_page_carries_connect_test_and_diagnose(page):
     assert 'Exchanges' in page.text_content('.window.settings .accounts h3')
 
 
+def test_an_accounts_metatrader_is_PICKED_and_fixed_on_the_screen(
+        page, tmp_path, monkeypatch):
+    """A desk would not start because the MetaTrader path had been pasted
+    with Windows' quotes, and the person at it does not open config
+    files. The row says what is wrong; the installed terminals are a list
+    to pick from; the pick survives the page's own repaint; Save fixes
+    it."""
+    from mt5trader import config as cfg
+    root = tmp_path / 'Program Files'
+    (root / 'CFI2 MetaTrader 5 Terminal').mkdir(parents=True)
+    exe = root / 'CFI2 MetaTrader 5 Terminal' / 'terminal64.exe'
+    exe.write_text('', encoding='utf-8')
+    monkeypatch.setattr(cfg, 'terminal_roots', lambda: [str(root)])
+
+    page.click('#open-settings')
+    page.wait_for_selector('.window.settings')
+    page.evaluate("""async (gone) => {
+        await fetch('/api/accounts/CFI Spot', {method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({terminal_path: gone})});
+        await window.MT5Settings.refresh();
+    }""", '"' + str(tmp_path / 'gone' / 'terminal64.exe') + '"')
+    row = page.locator('tr[data-account="CFI Spot"]')
+    problem = page.locator('tr[data-account="CFI Spot"] + tr.problem')
+    page.wait_for_selector('tr[data-account="CFI Spot"] .f-terminal-pick',
+                           timeout=WAIT)
+    # Said on the line under the row, in words, with what to do.
+    assert 'no MetaTrader 5 at' in problem.text_content()
+    assert 'Pick' in problem.text_content()
+
+    row.locator('.f-terminal-pick').select_option(str(exe))
+    assert row.locator('.f-terminal').input_value() == str(exe)
+    # The page repaints itself every few seconds; an unsaved pick must
+    # not be wiped by it.
+    page.evaluate('() => window.MT5Settings.render()')
+    row = page.locator('tr[data-account="CFI Spot"]')
+    assert row.locator('.f-terminal').input_value() == str(exe)
+
+    page.wait_for_selector('.toast.ok:has-text("press Save")', timeout=WAIT)
+    row.locator('.save-account').click()
+    page.wait_for_selector('.toast.ok:has-text("restarts by itself")',
+                           timeout=WAIT)
+    stored = json.load(open(page.paths['config'], encoding='utf-8'))
+    assert stored['accounts']['CFI Spot']['terminal_path'] == str(exe)
+    page.evaluate('() => window.MT5Settings.refresh()')
+    page.wait_for_timeout(200)
+    row = page.locator('tr[data-account="CFI Spot"]')
+    assert page.locator(
+        'tr[data-account="CFI Spot"] + tr.problem').count() == 0
+    assert 'this account' in row.locator(
+        '.f-terminal-pick option:checked').text_content()
+
+
 def test_the_exit_costs_belong_to_ONE_LADDER_and_the_override_CLEARS(page):
     """Commission, the allowance, the nights and the target are not one
     trade repeated: a gold basis and an oil differential are charged
@@ -1098,6 +1209,106 @@ def test_a_cost_typed_on_one_ladder_is_saved_to_THAT_pair(page):
 
     page.evaluate('() => { window.fetch = window.__realFetch; }')
     page.evaluate("() => document.getElementById('toasts').innerHTML = ''")
+
+
+HOLD_THE_PAIRS_READ = """() => {
+    window.__realFetch = window.__realFetch || window.fetch;
+    window.__releasePairs = null;
+    window.fetch = function (url, options) {
+        if (String(url) === '/api/pairs' &&
+                !(options && options.method === 'POST')) {
+          return new Promise(function (resolve) {
+            window.__releasePairs = function () {
+              resolve(window.__realFetch(url, options));
+            };
+          });
+        }
+        return window.__realFetch(url, options);
+    };
+}"""
+
+
+def test_a_box_typed_into_before_the_form_loads_is_not_half_overwritten(
+        page):
+    """CI, live: TP typed as 0 and saved as 20. Playwright's fill selects
+    the box, the form's own read lands and writes the saved 2, and the
+    0 goes in after it. A trader who types before the form has loaded
+    does the same. The form is now LOCKED until it shows what is in
+    force: nothing to type into, no Apply. The control: once the read
+    lands, the same box and Apply work, and 0 is saved as 0."""
+    open_ladder(page)
+    page.evaluate(HOLD_THE_PAIRS_READ)
+    try:
+        page.click('.ladder .ladder-cog')
+        page.wait_for_selector('.ladder .ls-tp', timeout=WAIT)
+        # The race, step by step, while the read is held.
+        page.focus('.ladder .ls-tp')
+        page.keyboard.press('Control+A')
+        assert page.is_disabled('.ladder .ls-tp')
+        assert page.is_disabled('.ladder .ls-save')
+        assert page.is_enabled('.ladder .ls-close')   # a way out stays
+        # ...and it SAYS so, rather than looking broken.
+        assert 'Loading' in page.text_content(
+            '.ladder .ls-head .ls-loading-note')
+        page.wait_for_function('() => !!window.__releasePairs',
+                               timeout=WAIT)
+        page.evaluate('() => window.__releasePairs()')
+        page.wait_for_function(
+            "() => !document.querySelector('.ladder .ladder-settings')"
+            ".classList.contains('ls-loading')", timeout=WAIT)
+        filled = page.input_value('.ladder .ls-tp')
+        page.keyboard.insert_text('0')
+        # Never the fill with the keystroke glued on.
+        assert page.input_value('.ladder .ls-tp') == filled
+        assert filled != '' and not filled.endswith('0')
+
+        # The control: loaded, it is the trader's again.
+        assert page.is_hidden('.ladder .ls-head .ls-loading-note')
+        assert page.is_enabled('.ladder .ls-tp')
+        assert page.is_enabled('.ladder .ls-save')
+        page.evaluate(SPY_ON_PAIR_SAVE)
+        page.fill('.ladder .ls-tp', '0')
+        page.click('.ladder .ls-save')
+        page.wait_for_function("() => window.__sent !== null", timeout=WAIT)
+        assert page.evaluate('() => window.__sent')[
+            'tp_target_pct_of_margin'] == 0
+    finally:
+        page.evaluate('() => { window.fetch = window.__realFetch; }')
+        page.evaluate("() => document.getElementById('toasts')"
+                      ".innerHTML = ''")
+        page.evaluate("() => document.querySelectorAll('.ladder-settings')"
+                      ".forEach(p => p.hidden = true)")
+
+
+def test_a_form_that_could_not_be_read_stays_locked_and_says_why(page):
+    """The read failed: the boxes still hold the LAST open's values, and
+    Apply would save those as if they had been typed. Locked, and the
+    header says what happened."""
+    open_ladder(page)
+    page.evaluate("""() => {
+        window.__realFetch = window.__realFetch || window.fetch;
+        window.fetch = function (url, options) {
+            if (String(url) === '/api/pairs' &&
+                    !(options && options.method === 'POST')) {
+              return Promise.reject(new Error('engine down'));
+            }
+            return window.__realFetch(url, options);
+        };
+    }""")
+    try:
+        page.click('.ladder .ladder-cog')
+        page.wait_for_selector('.ladder .ls-loading-note.failed',
+                               timeout=WAIT)
+        assert 'reopen' in page.text_content('.ladder .ls-loading-note')
+        assert page.is_disabled('.ladder .ls-tp')
+        assert page.is_disabled('.ladder .ls-save')
+        assert page.is_enabled('.ladder .ls-close')
+    finally:
+        page.evaluate('() => { window.fetch = window.__realFetch; }')
+        page.evaluate("() => document.getElementById('toasts')"
+                      ".innerHTML = ''")
+        page.evaluate("() => document.querySelectorAll('.ladder-settings')"
+                      ".forEach(p => p.hidden = true)")
 
 
 def test_the_rail_carries_no_form_the_market_can_outrun(page):
@@ -1458,7 +1669,9 @@ def tidy(page):
     moving when the click returns; a position read then is where a
     window WAS.
     """
-    page.click('#tidy')
+    # Shift: the plain row, the known baseline these tests start from.
+    # A plain click TILES the desk (test_tidy_tiles_the_desk...).
+    page.click('#tidy', modifiers=['Shift'])
     # A fresh baseline: two readings from THIS layout, not one left
     # over from a previous test's.
     page.evaluate("() => { window.__settleWas = {}; }")
@@ -5190,6 +5403,27 @@ def test_the_Algo_has_a_window_of_its_own_with_the_three_panels(page):
         assert 'Mean-rev' in text and '42 min' in text
         assert page.locator('.window.algowin .aw-tile.sell.hit').count() == 1
         assert page.text_content('.window.algowin .aw-mode') == 'SIGNALS'
+        # Each leg's account number and broker, across the top.
+        publisher.accounts_extra = {
+            'acct_a': {'login': 19514405, 'server': 'CFI3-Real',
+                       'company': 'CFI Financial Group'},
+            'acct_b': None}               # a leg that could not be read
+        publisher.publish()
+        page.wait_for_function(
+            "() => document.querySelector('.window.algowin .aw-legs')"
+            ".textContent.includes('#19514405')", timeout=WAIT)
+        legs = page.text_content('.window.algowin .aw-legs')
+        assert 'A XAUUSD_ \u00b7 #19514405 \u00b7 CFI Financial Group' in legs
+        # Control: unread is said, not left blank or shown as a number.
+        assert 'B GC1226 \u00b7 not read' in legs
+        # No company reported: the server's name stands in for it.
+        publisher.accounts_extra = {
+            'acct_a': {'login': 19514405, 'server': 'CFI3-Real',
+                       'company': None}}
+        publisher.publish()
+        page.wait_for_function(
+            "() => document.querySelector('.window.algowin .aw-legs')"
+            ".textContent.includes('CFI3-Real')", timeout=WAIT)
         # The Fair Spread window no longer carries the Algo.
         assert 'H to L signal' not in (page.text_content('.window.fairwin')
                                      if page.locator('.window.fairwin').count()
@@ -5197,9 +5431,101 @@ def test_the_Algo_has_a_window_of_its_own_with_the_three_panels(page):
     finally:
         publisher.algo = 'NONE'
         publisher.algo_block = None
+        publisher.accounts_extra = {}
         publisher.publish()
     page.wait_for_function(
         "() => !document.querySelector('.window.algowin')", timeout=WAIT)
+
+
+def test_the_history_filters_have_chips_that_say_whether_they_block(page):
+    """Calm, Coint and Corr - the filters that read the legs' own MT5
+    history - each on its own chip. Coint: PASS / FAIL with t and
+    half-life, 'Coint · watch' while it only shows and a FAIL red only
+    once it blocks; unmeasured is a dash watching, WAIT blocking. Calm
+    and Corr: OFF when off (the control), a cross when they hold entries
+    back, WAIT with the reason while unmeasured."""
+    open_ladder(page)
+    publisher = page.paths['publisher']
+    publisher.algo = 'ALGO'
+    coint = {'on': False, 't': -3.1, 'half_life_h': 9.5, 'limit_t': -2.86,
+             'limit_hl_h': 24, 'days': 7, 'state': 'PASS', 'now_at': None,
+             'note': None}
+    calm = {'on': False, 'moved_pct': None, 'limit': 2.0, 'days': 7,
+            'state': None, 'note': None}
+    corr = {'on': False, 'long': None, 'recent': None, 'recent_days': 15,
+            'days': None, 'min': 0.4, 'max_drop': 0.3, 'state': None,
+            'reason': None, 'note': None}
+    win = '.window.algowin '
+
+    def show(coint_over=None, calm_over=None, corr_over=None):
+        page.evaluate("() => document.activeElement && "
+                      "document.activeElement.blur()")
+        block = _algo_block()
+        block['filters']['coint'] = dict(coint, **(coint_over or {}))
+        block['filters']['calm'] = dict(calm, **(calm_over or {}))
+        block['filters']['corr'] = dict(corr, **(corr_over or {}))
+        publisher.algo_block = block
+        publisher.publish()
+
+    def wait_for(chip, text, label=None):
+        page.wait_for_function(
+            "([sel, t, l]) => { const c = document.querySelector(sel);"
+            " return c && c.querySelector('.aw-badge').textContent === t"
+            " && (l === null || c.querySelector('small').textContent === l); }",
+            arg=[win + chip, text, label], timeout=WAIT)
+        return page.locator(win + chip + ' .aw-badge')
+
+    try:
+        show()
+        page.wait_for_selector(win + '.aw-coint', timeout=WAIT)
+        b = wait_for('.aw-coint', 'PASS', 'Coint · watch')
+        assert 'ok' in b.get_attribute('class')
+        title = b.get_attribute('title')
+        assert 't -3.10' in title and '9.5 h' in title and '-2.86' in title
+        # The CONTROLS: off, Calm and Corr hold nothing and say OFF.
+        assert 'off' in wait_for('.aw-calm', 'OFF', 'Calm').get_attribute(
+            'class')
+        assert 'off' in wait_for('.aw-corr', 'OFF', 'Corr').get_attribute(
+            'class')
+        show({'t': -1.4, 'half_life_h': 40.0, 'state': 'FAIL'})
+        b = wait_for('.aw-coint', 'FAIL', 'Coint · watch')
+        assert 'wait' in b.get_attribute('class')
+        assert 'does not block' in b.get_attribute('title')
+        show({'t': -1.4, 'half_life_h': 40.0, 'state': 'FAIL', 'on': True},
+             {'on': True, 'moved_pct': -2.4, 'state': 'MOVING'},
+             {'on': True, 'long': 0.91, 'recent': 0.12, 'state': 'BROKEN',
+              'reason': "the legs' correlation broke"})
+        b = wait_for('.aw-coint', 'FAIL', 'Coint')
+        assert 'bad' in b.get_attribute('class')
+        assert 'no new trade' in b.get_attribute('title')
+        b = wait_for('.aw-calm', '\u2717')
+        assert 'bad' in b.get_attribute('class')
+        assert '-2.40%' in b.get_attribute('title')
+        b = wait_for('.aw-corr', '\u2717')
+        assert 'bad' in b.get_attribute('class')
+        assert '0.12' in b.get_attribute('title')
+        assert 'entries paused' in b.get_attribute('title')
+        show({'t': None, 'half_life_h': None, 'state': None, 'note': 'no leg'})
+        wait_for('.aw-coint', '\u2014', 'Coint · watch')
+        show({'t': None, 'half_life_h': None, 'state': None, 'note': 'no leg',
+              'on': True},
+             {'on': True, 'note': 'MT5 returned no 60-minute bars for leg A'},
+             {'on': True, 'reason': 'correlation of the legs not measured - '
+                                    'daily bars not read yet'})
+        b = wait_for('.aw-coint', 'WAIT', 'Coint')
+        assert 'no leg' in b.get_attribute('title')
+        b = wait_for('.aw-calm', 'WAIT')
+        assert 'no 60-minute bars' in b.get_attribute('title')
+        b = wait_for('.aw-corr', 'WAIT')
+        assert 'not measured' in b.get_attribute('title')
+        # Holding legs: the recent correlation itself, in green.
+        show(corr_over={'on': True, 'long': 0.91, 'recent': 0.88,
+                        'state': 'HOLDING'})
+        assert 'ok' in wait_for('.aw-corr', '0.88').get_attribute('class')
+    finally:
+        publisher.algo = 'NONE'
+        publisher.algo_block = None
+        publisher.publish()
 
 
 def test_a_blocked_signal_names_the_filter_that_held_it(page):
@@ -5250,6 +5576,9 @@ def test_in_a_position_the_Algo_window_shows_entry_legs_levels_and_the_bar(
         text = page.text_content('.window.algowin .aw-signal')
         assert 'LONG' in text and 'TP 59.31' in text and 'SL 58.91' in text
         assert '4351.10' in text and '4351.40' in text      # leg B fill/now
+        # The move beside it, in price and in %: +0.30 on 4351.10.
+        assert '(+0.30, +0.01%)' in text, text
+        assert '(+0.20, +0.00%)' in text, text               # leg A
         assert '50% to TP' in text
         publisher.algo_block = _algo_block(state='WATCHING', signal=None)
         publisher.publish()
@@ -5338,41 +5667,125 @@ def _click_a_bid(page):
                   "'.ladder .grid tbody td.bid').click()")
 
 
-def test_a_LIVE_ladder_is_locked_and_says_so(page):
-    """Algo or Manual, never both — on the SCREEN, not only in the
-    engine. While LIVE the ways in are off (and a click on the grid
-    sends nothing), the ladder says why, and the ways out stay."""
+def test_a_LIVE_ladder_still_trades_by_hand_and_says_how(page):
+    """Was: a LIVE ladder was locked. A manual trade may now sit beside
+    the LIVE Algo's: the ladder says so in a strip above it - your
+    clicks never close the Algo's trade, CLOSE ALL closes both - and the
+    ways in stay on: a click on the grid is sent."""
     open_ladder(page)
     try:
         _ladder_with_algo(page, 'LIVE')
-        page.wait_for_selector('.ladder .algo-lock:not([hidden])',
+        page.wait_for_selector('.ladder .algo-lock.beside:not([hidden])',
                                timeout=WAIT)
-        assert 'manual orders are off' in page.text_content(
-            '.ladder .algo-lock')
-        # A strip ABOVE the ladder, never in place of it: the prices are
-        # still the thing the trader is watching.
+        note = page.text_content('.ladder .algo-lock')
+        assert 'trade by hand beside it' in note
+        assert "never close the Algo's trade" in note
+        # A strip ABOVE the ladder, never in place of it.
         grid = page.locator('.ladder .grid').bounding_box()
         assert grid['width'] > 200 and grid['height'] > 200, grid
         lock = page.locator('.ladder .algo-lock').bounding_box()
         assert lock['y'] + lock['height'] <= grid['y'] + 1
-        assert page.is_disabled('.ladder .buy-touch')
-        assert page.is_disabled('.ladder .sell-touch')
-        assert page.is_disabled('.ladder .keypad .qty')
-        # A close is never withheld.
+        assert page.locator('.window.ladder.algo-live').count() == 0
+        assert page.is_enabled('.ladder .buy-touch')
+        assert page.is_enabled('.ladder .sell-touch')
+        assert page.is_enabled('.ladder .keypad .qty')
         assert page.is_enabled('.ladder .flatten')
         assert page.is_enabled('.ladder .close-limit-go')
 
         page.evaluate(SPY_ON_COMMANDS)
-        page.evaluate("() => { document.getElementById('toasts')"
-                      ".innerHTML = ''; }")
+        page.evaluate("() => { window.MT5Trader.state.snapshot"
+                      ".confirm_market_clicks = false; }")
         _click_a_bid(page)
-        page.wait_for_selector('.toast:has-text("manual orders are off")',
-                               timeout=WAIT)
-        assert not page.evaluate(
-            "() => window.__commands.some(c => c.kind === 'click')")
+        page.wait_for_function(
+            "() => window.__commands.some(c => c.kind === 'click')",
+            timeout=WAIT)
     finally:
         page.evaluate('() => { window.fetch = window.__realFetch || '
                       'window.fetch; }')
+        _algo_off(page)
+
+
+def _one_click_command(page):
+    """The command one click on the grid's first bid sends."""
+    page.evaluate(SPY_ON_COMMANDS)
+    page.evaluate("() => { window.MT5Trader.state.snapshot"
+                  ".confirm_market_clicks = false; }")
+    _click_a_bid(page)
+    page.wait_for_function(
+        "() => window.__commands.some(c => c.kind === 'click')",
+        timeout=WAIT)
+    page.evaluate('() => { window.fetch = window.__realFetch || '
+                  'window.fetch; }')
+    return [c for c in page.evaluate('() => window.__commands')
+            if c['kind'] == 'click']
+
+
+def test_a_click_under_LIVE_sends_the_same_command_as_with_LIVE_off(page):
+    """The desktop ladder's click path does not change under LIVE: the
+    same click, with the Algo off and then LIVE, sends the same
+    command."""
+    open_ladder(page)
+    try:
+        _algo_off(page)
+        off = _one_click_command(page)
+        _ladder_with_algo(page, 'LIVE')
+        on = _one_click_command(page)
+        assert len(off) == 1 and off == on, (off, on)
+    finally:
+        page.evaluate('() => { window.fetch = window.__realFetch || '
+                      'window.fetch; }')
+        _algo_off(page)
+
+
+def _two_owners():
+    return [_open_position(position_id='PA', side='SELL', quantity=1.0,
+                           entry_spread=59.30, source='ALGO'),
+            _open_position(position_id='PM', side='BUY', quantity=2.0,
+                           entry_spread=59.05, source='MANUAL')]
+
+
+def test_the_ladder_footer_tags_the_Algos_position_and_the_manual_one(
+        page):
+    """Beside a LIVE Algo the trader sees, on the ladder itself, which
+    position is the Algo's and which is theirs - each tagged, each with
+    its own net and entry - and the positions list says the same."""
+    open_ladder(page)
+    publisher = page.paths['publisher']
+    try:
+        _ladder_with_algo(page, 'LIVE')
+        publisher.positions = _two_owners()
+        publisher.net_position = 1.0
+        publisher.publish()
+        page.wait_for_selector('.ladder .footer .owners:not([hidden]) '
+                               '.owner-manual', timeout=WAIT)
+        algo_tag = page.text_content('.ladder .footer .owner-algo')
+        manual_tag = page.text_content('.ladder .footer .owner-manual')
+        assert 'ALGO' in algo_tag and '-1' in algo_tag and '59.3' in algo_tag
+        assert 'MANUAL' in manual_tag and '+2' in manual_tag
+        assert '59.05' in manual_tag
+        page.evaluate("""() => { const s = window.MT5Trader.state;
+            s.open = ['monitor:']; s.monitorTab = 'positions';
+            window.MT5Trader.render(); }""")
+        page.wait_for_selector('.monitor tr[data-position="PA"] .who-algo',
+                               timeout=WAIT)
+        assert page.text_content(
+            '.monitor tr[data-position="PM"] .who-tag') == 'MANUAL'
+
+        # The CONTROL: the Algo off, a manual position only - the
+        # footer says nothing new.
+        _algo_off(page)
+        publisher.positions = _two_owners()[1:]
+        publisher.publish()
+        page.wait_for_function(
+            "() => { const o = document.querySelector("
+            "'.ladder .footer .owners'); return o && o.hidden; }",
+            timeout=WAIT)
+    finally:
+        page.evaluate("""() => { const s = window.MT5Trader.state;
+            s.open = []; window.MT5Trader.render(); }""")
+        publisher.positions = None
+        publisher.net_position = 0.0
+        publisher.publish()
         _algo_off(page)
 
 
@@ -5672,9 +6085,64 @@ def test_a_signals_alert_is_said_once_and_stays_until_dismissed(page):
         publisher.publish()
 
 
-def test_your_position_is_marked_on_the_ladder_and_named_yours(page):
-    """A manual position the Algo watches: YOUR SHORT in its window, and
-    its entry / target / stop tagged on the ladder's own prices."""
+def test_every_alert_box_says_when_it_happened(page):
+    """A wall of alerts is a history: each box carries the time of the
+    ALERT (the engine's own `at`), not when the page drew it, with its
+    date - today's included."""
+    open_ladder(page)
+    page.evaluate("() => document.getElementById('toasts').innerHTML = ''")
+    publisher = page.paths['publisher']
+    publisher.algo = 'ALGO'
+    now = time.time()
+    expect = page.evaluate(
+        """(at) => { const d = new Date(at * 1000);
+                     const p = n => (n < 10 ? '0' : '') + n;
+                     return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-'
+                            + p(d.getDate()) + ' ' + p(d.getHours()) + ':'
+                            + p(d.getMinutes()) + ':' + p(d.getSeconds()); }""",
+        now - 20)
+    publisher.algo_block = _algo_block(signal_alert={
+        'id': 'T1', 'seq': 1, 'kind': 'EXIT', 'side': 'SELL',
+        'reason': 'stop', 'at': now - 20,
+        'text': 'Stop loss — close your SELL 1 at 9.9860 (net -502.00)'})
+    try:
+        publisher.publish()
+        page.wait_for_selector('#toasts .toast.signal', timeout=WAIT)
+        stamp = page.text_content('#toasts .toast.signal .toast-time')
+        assert stamp == expect, (stamp, expect)
+        page.locator('#toasts .toast.signal').first.click()
+        # Another day: its own date, not today's.
+        dated = page.evaluate(
+            """(at) => { const d = new Date(at * 1000);
+                         return d.getFullYear() + '-'; }""", now - 3 * 86400)
+        publisher.algo_block = _algo_block(signal_alert={
+            'id': 'T2', 'seq': 2, 'kind': 'EXIT', 'side': 'SELL',
+            'reason': 'stop', 'at': now - 3 * 86400, 'text': 'old one'})
+        publisher.publish()
+        page.wait_for_selector('#toasts .toast.signal', timeout=WAIT)
+        assert page.text_content(
+            '#toasts .toast.signal .toast-time').startswith(dated)
+        page.locator('#toasts .toast.signal').first.click()
+    finally:
+        publisher.algo = 'NONE'
+        publisher.algo_block = None
+        publisher.publish()
+
+
+def test_an_ordinary_toast_is_stamped_too(page):
+    open_ladder(page)
+    page.evaluate("() => document.getElementById('toasts').innerHTML = ''")
+    page.evaluate("() => window.MT5Trader.toast('hello', 'ok')")
+    stamp = page.text_content('#toasts .toast .toast-time')
+    assert len(stamp) == 19 and stamp.count(':') == 2, stamp
+    assert stamp[4] == '-' and stamp[7] == '-' and stamp[10] == ' ', stamp
+    page.evaluate("() => document.getElementById('toasts').innerHTML = ''")
+
+
+def test_a_position_is_marked_on_the_ladder_and_named_plainly(page):
+    """A manual position the Algo watches: SHORT in its window - not
+    "YOUR SHORT", the desk's own word - and its entry / target / stop
+    tagged on the ladder's own prices."""
     open_ladder(page)
     publisher = page.paths['publisher']
     levels = page.evaluate(
@@ -5686,26 +6154,2377 @@ def test_your_position_is_marked_on_the_ladder_and_named_yours(page):
             'closing_spread': levels[5], 'break_even': None,
             'tp': levels[7], 'sl': levels[2], 'exit': None}
     publisher.algo_block = _algo_block(state='IN_POSITION', signal=None,
-                                       positions=[held])
+                                       positions=[held], mean=levels[6])
     try:
         publisher.publish()
         page.wait_for_selector('.ladder .lvl-tag.tp', timeout=WAIT)
         assert page.locator('.ladder .lvl-tag.entry').count() == 1
         assert page.locator('.ladder .lvl-tag.sl').count() == 1
+        # M: the Algo's mean, on its row, while the position is on.
+        mean = page.locator('.ladder .lvl-tag.mean')
+        assert mean.count() == 1 and mean.text_content() == 'M'
         # Unmeasured is not marked: no break-even, no BE tag.
         assert page.locator('.ladder .lvl-tag.be').count() == 0
         page.wait_for_function(
             "() => (document.querySelector('.window.algowin .aw-pos')"
-            " || {textContent: ''}).textContent.includes('YOUR SHORT')",
+            " || {textContent: ''}).textContent.indexOf('SHORT 1') === 0",
             timeout=WAIT)
-        # The control: the Algo's own position is not called yours.
-        held['source'] = 'ALGO'
+        assert 'YOUR' not in page.text_content('.window.algowin .aw-pos')
+        # CONTROL - flat: no M. It is there to track a position.
+        publisher.algo_block = _algo_block(mean=levels[6])
+        publisher.publish()
+        page.wait_for_selector('.ladder .lvl-tag.tp', state='detached',
+                               timeout=WAIT)
+        assert page.locator('.ladder .lvl-tag.mean').count() == 0
+    finally:
+        publisher.algo = 'NONE'
+        publisher.algo_block = None
+        publisher.publish()
+
+
+def _combined_short(levels, covered=0.0):
+    return {'position_id': 'AVG:P1+P2', 'combined': True,
+            'position_ids': ['P1', 'P2'], 'side': 'SELL', 'quantity': 2.0,
+            'source': 'MANUAL', 'entry_spread': levels[4],
+            'closing_spread': levels[5], 'break_even': levels[4],
+            'tp': levels[7], 'sl': levels[2], 'tp_money': 6.0,
+            'sl_money': -9.0, 'net_pnl': -1.5, 'exit': None,
+            'opened_at': time.time() - 600, 'age_sec': 600.0,
+            'leg_a_side': 'BUY', 'leg_a_volume': 0.2, 'leg_a_entry': 4607.5,
+            'leg_a_now': 4607.4, 'leg_b_side': 'SELL', 'leg_b_volume': 0.2,
+            'leg_b_entry': 4666.6, 'leg_b_now': 4660.8,
+            'fills': [{'position_id': 'P1', 'quantity': 1.0,
+                       'entry_spread': levels[6], 'opened_at': time.time() - 600,
+                       'net_pnl': -3.0},
+                      {'position_id': 'P2', 'quantity': 1.0,
+                       'entry_spread': levels[2], 'opened_at': time.time() - 60,
+                       'net_pnl': 1.5}],
+            'close_covered': covered}
+
+
+def test_two_fills_read_as_one_averaged_position(page):
+    """The ladder and the Algo window show ONE position: its size, its
+    average, one set of tags - and the fills behind it folded away."""
+    open_ladder(page)
+    publisher = page.paths['publisher']
+    levels = page.evaluate(
+        """() => window.MT5Trader.state.snapshot
+             .pairs['XAUUSD_|GC1226'].rows.map(r => r.level)""")
+    publisher.algo = 'ALGO'
+    publisher.algo_block = _algo_block(state='IN_POSITION', signal=None,
+                                       positions=[_combined_short(levels)])
+    try:
         publisher.publish()
         page.wait_for_function(
             "() => (document.querySelector('.window.algowin .aw-pos')"
-            " || {textContent: ''}).textContent.indexOf('SHORT') === 0",
+            " || {textContent: ''}).textContent.indexOf('SHORT 2') === 0",
+            timeout=WAIT)
+        line = page.text_content('.window.algowin .aw-line')
+        assert 'SELL 2 @' in line and 'avg' in line, line
+        signal = page.text_content('.window.algowin .aw-signal')
+        assert 'Avg entry' in signal and '(2 fills)' in signal
+        assert 'Leg B (SELL 0.2)' in signal and '(oldest)' in signal
+        # One set of tags, the entry marked as the average.
+        assert page.locator('.ladder .lvl-tag.entry').count() == 1
+        assert page.text_content('.ladder .lvl-tag.entry') == 'AVG'
+        # The fills: folded by default...
+        assert page.evaluate(
+            "() => document.querySelector('.aw-fills').open") is False
+        page.click('.aw-fills summary')
+        page.wait_for_timeout(700)               # three repaints later
+        assert page.evaluate(
+            "() => document.querySelector('.aw-fills').open") is True
+        assert '#2 SELL 1' in page.text_content('.aw-fills')
+        page.click('.aw-fills summary')          # folded again
+        page.wait_for_timeout(500)
+        assert page.evaluate(
+            "() => document.querySelector('.aw-fills').open") is False
+        # No close order, or one that covers the whole: no warning.
+        assert page.locator('.aw-cover').count() == 0
+    finally:
+        publisher.algo = 'NONE'
+        publisher.algo_block = None
+        publisher.publish()
+
+
+def test_a_close_that_covers_part_of_the_whole_is_said(page):
+    open_ladder(page)
+    publisher = page.paths['publisher']
+    levels = page.evaluate(
+        """() => window.MT5Trader.state.snapshot
+             .pairs['XAUUSD_|GC1226'].rows.map(r => r.level)""")
+    publisher.algo = 'ALGO'
+    publisher.algo_block = _algo_block(
+        state='IN_POSITION', signal=None,
+        positions=[_combined_short(levels, covered=1.0)])
+    try:
+        publisher.publish()
+        page.wait_for_selector('.aw-cover', timeout=WAIT)
+        text = page.text_content('.aw-cover')
+        assert 'covers 1 of 2' in text and 'other 1 has no close' in text
+        # Control: covering the whole, nothing to say.
+        publisher.algo_block = _algo_block(
+            state='IN_POSITION', signal=None,
+            positions=[_combined_short(levels, covered=2.0)])
+        publisher.publish()
+        page.wait_for_function(
+            "() => !document.querySelector('.aw-cover')", timeout=WAIT)
+    finally:
+        publisher.algo = 'NONE'
+        publisher.algo_block = None
+        publisher.publish()
+
+
+def test_the_position_limit_is_said_once_it_is_reached(page):
+    open_ladder(page)
+    publisher = page.paths['publisher']
+    levels = page.evaluate(
+        """() => window.MT5Trader.state.snapshot
+             .pairs['XAUUSD_|GC1226'].rows.map(r => r.level)""")
+    publisher.algo = 'ALGO'
+    publisher.algo_block = _algo_block(
+        state='IN_POSITION', signal=None,
+        positions=[_combined_short(levels)])
+    two = [{'position_id': 'P%d' % i, 'side': 'SELL', 'quantity': 1.0,
+            'entry_spread': levels[4], 'source': 'MANUAL',
+            'leg_a': {'volume': 0.1}, 'leg_b': {'volume': 0.1}}
+           for i in (1, 2)]
+    try:
+        publisher.pair_extra = {'max_positions': 2, 'positions': two}
+        publisher.publish()
+        page.wait_for_selector('.aw-limit', timeout=WAIT)
+        assert '2 of 2 positions on' in page.text_content('.aw-limit')
+        assert 'Closes always work' in page.text_content('.aw-limit')
+        # Control: one on, nothing working - under the limit, not said.
+        publisher.pair_extra = {'max_positions': 2, 'positions': two[:1]}
+        publisher.publish()
+        page.wait_for_function(
+            "() => !document.querySelector('.aw-limit')", timeout=WAIT)
+        # A working add counts: one on + one working = the limit.
+        publisher.pair_extra = {'max_positions': 2, 'positions': two[:1],
+                                'orders': [{'order_id': 'W1', 'side': 'SELL',
+                                            'level': levels[1],
+                                            'quantity': 1.0,
+                                            'filled_quantity': 0.0,
+                                            'state': 'WORKING',
+                                            'position_id': None}]}
+        publisher.publish()
+        page.wait_for_selector('.aw-limit', timeout=WAIT)
+        assert '1 on + 1 working add = 2 of 2' in page.text_content(
+            '.aw-limit')
+        # Control: the limit off, never said.
+        publisher.pair_extra = {'max_positions': 0, 'positions': two}
+        publisher.publish()
+        page.wait_for_function(
+            "() => !document.querySelector('.aw-limit')", timeout=WAIT)
+    finally:
+        publisher.pair_extra = {}
+        publisher.algo = 'NONE'
+        publisher.algo_block = None
+        publisher.publish()
+
+
+def test_a_derive_that_found_nothing_says_what_held_it_back(page):
+    """'derived 0 signal(s)' on its own reads as a broken replay.
+
+    This is the whole reason the engine now returns the reasons: the
+    note has to say that the Algo LOOKED and declined, and why, or the
+    screen cannot tell a filter doing its job from a derive that never
+    ran.
+    """
+    page.evaluate("""() => {
+        const s = window.MT5Trader.state;
+        s.open = ['monitor:'];
+        s.monitorTab = 'analysis';
+        window.MT5Trader.render();
+    }""")
+    page.wait_for_selector('.monitor .an-derive', timeout=WAIT)
+    page.evaluate("""() => {
+        // Stand in for the engine: the command log and its result.
+        window.__realFetch = window.fetch;
+        const json = (body) => Promise.resolve(new Response(
+            JSON.stringify(body),
+            {status: 200, headers: {'Content-Type': 'application/json'}}));
+        window.fetch = function (url, options) {
+            const at = String(url);
+            if (at.indexOf('/api/command') >= 0) {
+                return json({ok: true, id: 'cmd1'});
+            }
+            if (at.indexOf('/api/result/') >= 0) {
+                return json({ok: true, data: {
+                    ok: true, days: 30, written: 0,
+                    pairs: {'XAUUSD_|GC1226': {
+                        ok: true, derived: 0, replaced: 0,
+                        held: {'edge filter': 400, 'trend': 12}}},
+                    held: {'edge filter': 400, 'trend': 12}}});
+            }
+            return window.__realFetch(url, options);
+        };
+    }""")
+    page.click('.monitor .an-derive')
+    page.wait_for_selector('.monitor .an-derive-out', timeout=WAIT)
+    for _ in range(40):
+        note = page.text_content('.monitor .an-derive-out')
+        if 'held back' in note:
+            break
+        page.wait_for_timeout(100)
+    note = page.text_content('.monitor .an-derive-out')
+    assert 'derived 0 signal(s) over 30 days' in note
+    # The counts, biggest first, and the total so the size of it reads.
+    assert 'held back 412 time(s)' in note
+    # The count is in brackets, not run on after the reason: a reason
+    # that ends in a word made "under the nx required 1" of it.
+    assert 'edge filter (400)' in note and 'trend (12)' in note
+    assert note.index('edge filter') < note.index('trend')
+    page.evaluate('() => { window.fetch = window.__realFetch; }')
+
+
+def test_the_journal_puts_the_levels_in_columns(page):
+    """'Algo: stop loss' on its own cannot tell a stop that was hit
+    from a stop that was set in the wrong place \u2014 and a prose line
+    under the row cannot be compared with the row above it."""
+    page.errors.clear()      # earlier tests raise on purpose
+    page.evaluate("""() => {
+        const s = window.MT5Trader.state;
+        s.open = ['monitor:'];
+        s.monitorTab = 'analysis';
+        s.analysis = {ok: true, names: {'A|B': 'Oil basis'},
+          summary: {count: 1, closed: 1, net_pnl: -205.0, win_rate: 0.0,
+                    wins: 0, losses: 1},
+          drawdown: {}, calibration: {}, shadow: {}, excursion: [],
+          signals: [],
+          journal: [{position_id: 'P1', pair_key: 'A|B', side: 'SELL',
+            closed_at: 1762600000, source: 'ALGO', quantity: 1.0,
+            exit_reason: 'Algo: stop loss',
+            exit: {break_even: 71.20, tp: 70.55, sl: 71.40,
+                   on_level: 'sl',
+                   sized_by: '2% of margin (4,720.00/spread)',
+                   level_money: -205.0, gap: 0.06, gap_word: 'past',
+                   note: null},
+            entry_spread: 71.0, exit_spread: 71.46, held_sec: 900,
+            entry_z: 2.6, exit_z: 3.1,
+            leg_a: {side: 'BUY', entry: 101.118},
+            leg_b: {side: 'SELL', entry: 115.554},
+            pnl: -205.0, cum_pnl: -205.0}]};
+        s.analysisAt = Date.now();
+        window.MT5Trader.render();
+    }""")
+    page.wait_for_selector('.monitor .analysis table', timeout=WAIT)
+    text = page.text_content('.monitor .analysis')
+    for heading in ('Break-even', 'Target', 'Stop', 'vs level'):
+        assert heading in text, heading
+    assert '71.2000' in text and '70.5500' in text and '71.4000' in text
+    assert '0.0600' in text and 'past' in text
+    # The one that fired is marked, and only that one.
+    assert page.locator('.monitor .analysis td.on-level').count() == 1
+    marked = page.text_content('.monitor .analysis td.on-level')
+    assert '71.4000' in marked
+    # The setting that put it there is a tooltip, not a column of prose.
+    assert '2% of margin' in page.get_attribute(
+        '.monitor .analysis td.on-level', 'title')
+    # And no prose line survives under the row.
+    assert page.locator('.monitor .analysis tr.detail').count() == 0
+    assert page.errors == []
+
+
+def test_a_level_nobody_recorded_is_a_dash_not_a_number(page):
+    """CONTROL. Unmeasured is not zero and is not today's settings."""
+    page.errors.clear()
+    page.evaluate("""() => {
+        const s = window.MT5Trader.state;
+        s.open = ['monitor:'];
+        s.monitorTab = 'analysis';
+        s.analysis = {ok: true, names: {'A|B': 'Oil basis'},
+          summary: {}, drawdown: {}, calibration: {}, shadow: {},
+          excursion: [], signals: [],
+          journal: [{position_id: 'P9', pair_key: 'A|B', side: 'SELL',
+            closed_at: 1762600000, source: 'ALGO', quantity: 1.0,
+            exit_reason: 'Algo: stop loss',
+            exit: {break_even: null, tp: null, sl: null, on_level: 'sl',
+                   sized_by: null, level_money: null, gap: null,
+                   gap_word: null,
+                   note: 'the level it was measured against was not ' +
+                         'recorded \u2014 kept from this version on'},
+            entry_spread: 71.0, exit_spread: 71.46, held_sec: 900,
+            leg_a: {side: 'BUY', entry: 101.118},
+            leg_b: {side: 'SELL', entry: 115.554},
+            pnl: -205.0, cum_pnl: -205.0}]};
+        s.analysisAt = Date.now();
+        window.MT5Trader.render();
+    }""")
+    page.wait_for_selector('.monitor .analysis table', timeout=WAIT)
+    assert page.locator('.monitor .analysis td.on-level').count() == 0
+    titles = page.locator('.monitor .analysis td.hint[title]')
+    assert titles.count() >= 3          # all three levels say why
+    assert 'not recorded' in titles.first.get_attribute('title')
+    assert page.errors == []
+
+
+def test_the_signal_journal_reads_like_the_trade_journal(page):
+    """The same columns in the same order, so the two halves of the
+    page can be read against each other \u2014 and the signals are
+    recorded off the live book, not simulated."""
+    page.errors.clear()
+    page.evaluate("""() => {
+        const s = window.MT5Trader.state;
+        s.open = ['monitor:'];
+        s.monitorTab = 'analysis';
+        s.analysis = {ok: true, names: {'A|B': 'Oil basis'},
+          summary: {}, drawdown: {}, calibration: {}, shadow: {},
+          excursion: [], journal: [],
+          signal_tally: {armed: 2, blocked: 1, entered: 1, no_entry: 0,
+                         tp: 0, sl: 1, win_rate: 0.0, net_pnl: -205.0,
+                         live: 2, replayed: 0, priced: 1, settled: 1},
+          signals: [
+            {pair_key: 'A|B', side: 'SELL', source: 'LIVE', state: 'CLOSED',
+             outcome: 'SL', armed_at: 1762600000, armed_z: 2.61,
+             closed_z: 3.12, entry: 71.0, exit_spread: 71.46,
+             break_even: 71.20, tp: 70.55, sl: 71.40,
+             quantity: 1.0, held_min: 15.0,
+             leg_a_side: 'BUY', leg_a_entry: 101.118,
+             leg_b_side: 'SELL', leg_b_entry: 115.554,
+             net_pnl: -205.0, cum_pnl: -205.0,
+             why: 'never came back to the mean'},
+            {pair_key: 'A|B', side: 'SELL', source: 'LIVE', state: 'CLOSED',
+             outcome: 'BLOCKED', armed_at: 1762500000, armed_z: 2.55,
+             break_even: null, tp: null, sl: null,
+             net_pnl: null, cum_pnl: -205.0,
+             why: 'edge filter: capture is 0.02x the round trip \u00b7 ' +
+               'edge 0.02x of 1.50x'}]};
+        s.analysisAt = Date.now();
+        window.MT5Trader.render();
+    }""")
+    page.wait_for_selector('.monitor .analysis table', timeout=WAIT)
+    text = page.text_content('.monitor .analysis')
+    for heading in ('Size', 'Leg A in', 'Leg B in', 'Running', 'Why',
+                    'Break-even'):
+        assert heading in text, heading
+    assert 'BUY 101.118' in text and 'SELL 115.554' in text
+    assert '2.61' in text and '3.12' in text
+    # The levels as columns, with the one that fired marked.
+    assert '71.2000' in text and '70.5500' in text and '71.4000' in text
+    assert page.locator('.monitor .analysis td.on-level').count() == 1
+    # The refusal keeps its words, in the WHY column.
+    assert 'edge 0.02x of 1.50x' in text
+    # Recorded, not simulated: the word that was wrong is gone.
+    assert 'hypothetical' not in text.lower()
+    assert 'recorded off the live book' in text.lower()
+    assert page.errors == []
+
+
+def write_chart_history(page, key, tf, count=150, age_sec=0.0,
+                        volume=False, volume_note=None):
+    """What the engine writes when the chart asks for MT5's candles.
+    `age_sec`: how long ago it was read - its candles end then.
+    `volume`: the candles carry both legs' tick volume per finer bar."""
+    from mt5trader import chart
+    seconds = tf * 60
+    now = time.time() - age_sec
+    end = now - now % seconds
+    candles, x = [], 59.1
+    for i in range(count):
+        t = end - seconds * (count - 1 - i)
+        o = x
+        x += 0.02 * math.sin(i / 6.0) + (0.6 if i == count - 3 else 0)
+        candles.append({'t': t, 'o': o, 'h': max(o, x) + 0.01,
+                        'l': min(o, x) - 0.01, 'c': x})
+        if volume:
+            # Busiest near 59.10: the point of control sits there.
+            weight = round(1000.0 / (1.0 + 400.0 * (x - 59.1) ** 2), 2)
+            candles[-1]['f'] = [[o, weight], [x, weight]]
+            candles[-1]['v'] = 2 * weight
+    path = chart.history_path(page.paths['status'])
+    try:
+        body = json.load(open(path, encoding='utf-8'))
+    except (OSError, ValueError):
+        body = {}
+    body[f'{key}#{tf}'] = {
+        'ok': True, 'pair': key, 'timeframe_min': tf, 'length': 20,
+        'entry_z': 2.5, 'stop_z': None, 'algo_timeframe_min': 15,
+        'anchor': 0.0, 'at': now, 'volume_measure': 'tick',
+        'volume_note': volume_note, 'candles': candles}
+    with open(path, 'w', encoding='utf-8') as f:
+        json.dump(body, f)
+
+
+def test_the_chart_opens_and_closes_from_the_ladder(page):
+    """15m, 1h and 4h candles of the spread with the Algo's bands round
+    them - the mean and the entry - and the z of
+    each candle against its own band: whether the spread is past the
+    band, on the screen. Opened and closed from the ladder's title bar."""
+    key = 'XAUUSD_|GC1226'
+    write_chart_history(page, key, 15)
+    write_chart_history(page, key, 60)
+    page.errors.clear()
+    button = page.locator('.ladder[data-pair="%s"] .chart-btn' % key)
+    assert page.locator('.window.chartwin').count() == 0
+    button.click()
+    page.wait_for_selector('.window.chartwin .cw-spread svg', timeout=WAIT)
+    win = page.locator('.window.chartwin')
+    assert 'Gold basis' in win.locator('.cw-pair').text_content()
+    assert '15-minute candles' in win.locator('.cw-size').text_content()
+    assert 'on' in win.locator('.cw-tfs button[data-tf="15"]') \
+        .get_attribute('class')
+    # The spread: candles, the band's middle, +-1 and +-2 sigma, and the
+    # entry either side.
+    assert win.locator('.cw-spread .cw-candle').count() == 60
+    assert win.locator('.cw-spread .cw-mean').count() == 1
+    # The +-1 and +-2 sigma lines are not drawn: the entry and the mean
+    # are the levels a trade is read against.
+    assert win.locator('.cw-spread .cw-band').count() == 0
+    assert win.locator('.cw-spread .cw-band-entry').count() == 2
+    # z against each candle's own band, with the same levels across.
+    assert win.locator('.cw-z .cw-candle').count() == 60
+    assert win.locator('.cw-z .cw-sd').count() == 0
+    assert win.locator('.cw-z .cw-entry-up').count() == 1
+    assert win.locator('.cw-z .cw-entry-down').count() == 1
+    assert win.locator('.cw-z .cw-stop').count() == 0     # the z-stop is off
+    # The jump near the end closes beyond the entry band, and is marked.
+    assert win.locator('.cw-z .cw-candle.beyond').count() >= 1
+    assert 'these are its bands' in win.locator('.cw-note').text_content()
+    # HOVER: the candle under the pointer, in price and in sigma - its
+    # open, high, low and close, the mean and every band line - with a
+    # crosshair through it on BOTH charts.
+    box = win.locator('.cw-spread').bounding_box()
+    page.mouse.move(box['x'] + box['width'] * 0.6,
+                    box['y'] + box['height'] * 0.5)
+    page.wait_for_selector('.chartwin .cw-tip:not([hidden])', timeout=WAIT)
+    tip = win.locator('.cw-tip').text_content()
+    for word in ('Price', 'Score', 'Open', 'High', 'Low', 'Close', 'Range',
+                 'Mean', '+ entry', '\u2212 entry', '15-minute candles'):
+        assert word in tip, word
+    # Each price with its score, a plain number - no sigma symbol.
+    values = win.locator('.cw-tip td').all_text_contents()
+    assert values and not any('\u03c3' in v for v in values), values
+    scores = win.locator('.cw-tip td.z').all_text_contents()
+    # The bands' own scores: the entry either side, and the mean at 0.
+    assert {'+2.50', '0.00', '-2.50'} <= set(scores), scores
+    # The bands it gives are the entry and the mean - nothing between.
+    labels = win.locator('.cw-tip th').all_text_contents()
+    for word in ('+2\u03c3', '+1\u03c3', '\u22121\u03c3', '\u22122\u03c3', '1\u03c3'):
+        assert word not in labels, word
+    assert win.locator('.cw-z .cw-xline:not([hidden])').count() == 1
+    assert win.locator('.cw-spread .cw-xline:not([hidden])').count() == 1
+    # The level under the pointer, read off the axis it is over.
+    assert win.locator('.cw-spread .cw-ylabel:not([hidden])').count() == 1
+    # The readout is the candle's own numbers: its high is its high.
+    readout = page.evaluate('''() => {
+        const node = document.querySelector('.chartwin');
+        const tip = node.querySelector('.cw-tip').textContent;
+        const shown = node._drawn.shown;
+        return {tip, highs: shown.map(c => c.h.toFixed(4))};
+    }''')
+    assert any(h in readout['tip'] for h in readout['highs'])
+    # Away from the chart, it all goes.
+    page.mouse.move(box['x'] - 40, box['y'] - 40)
+    page.wait_for_timeout(150)
+    assert win.locator('.cw-tip:not([hidden])').count() == 0
+    assert win.locator('.cw-xline:not([hidden])').count() == 0
+    assert 'Min:' in win.text_content() and 'Max:' in win.text_content()
+    assert 'on' in button.get_attribute('class')
+    # 1h candles: the same chart, read off the 1-hour history.
+    win.locator('.cw-tfs button[data-tf="60"]').click()
+    page.wait_for_function(
+        "document.querySelector('.chartwin .cw-size').textContent"
+        ".indexOf('1-hour') === 0", timeout=WAIT)
+    page.wait_for_function(
+        "document.querySelector('.chartwin .cw-note').textContent"
+        ".indexOf('the Algo itself reads 15-minute') >= 0", timeout=WAIT)
+    # Closed by the trader: the same button...
+    button.click()
+    page.wait_for_timeout(200)
+    assert page.locator('.window.chartwin').count() == 0
+    assert 'on' not in button.get_attribute('class').split()
+    # ...or the window's own close.
+    button.click()
+    page.wait_for_selector('.window.chartwin', timeout=WAIT)
+    page.click('.window.chartwin .close')
+    page.wait_for_timeout(200)
+    assert page.locator('.window.chartwin').count() == 0
+    assert page.errors == []
+
+
+def test_the_signal_journal_names_the_accounts_the_edge_and_hides_the_unconfirmed(
+        page):
+    """Each row says which account at which broker each leg was on and
+    what the edge filter read; a stretch armed and let go without ever
+    confirming is not a signal, so it is not listed until asked for."""
+    page.errors.clear()
+    page.evaluate("""() => {
+        const s = window.MT5Trader.state;
+        s.open = ['monitor:'];
+        s.monitorTab = 'analysis';
+        s.showUnconfirmed = false;
+        s.analysis = {ok: true, names: {'A|B': 'Oil basis'},
+          summary: {}, drawdown: {}, calibration: {}, shadow: {},
+          excursion: [], journal: [],
+          signal_tally: {armed: 2, blocked: 1, entered: 0, no_entry: 1},
+          signals: [
+            {pair_key: 'A|B', side: 'SELL', source: 'LIVE', state: 'CLOSED',
+             outcome: 'BLOCKED', armed_at: 1762500000, armed_z: 2.55,
+             leg_a_account: 'CFI', leg_a_broker: 'CFI Financial Group',
+             leg_b_account: 'FxPro', leg_b_broker: 'FxPro Financial',
+             edge_ratio: 0.42, edge_required: 1.5, edge_on: true,
+             net_pnl: null, cum_pnl: null, why: 'edge filter'},
+            {pair_key: 'A|B', side: 'BUY', source: 'LIVE', state: 'CLOSED',
+             outcome: 'NO_ENTRY', armed_at: 1762400000, armed_z: -7.73,
+             edge_ratio: 2.1, edge_required: 1.5, edge_on: false,
+             net_pnl: null, cum_pnl: null, why: 'came back'}]};
+        s.analysisAt = Date.now();
+        window.MT5Trader.render();
+    }""")
+    page.wait_for_selector('.monitor .analysis table', timeout=WAIT)
+    text = page.text_content('.monitor .analysis')
+    assert 'A: CFI · CFI Financial Group' in text
+    assert 'B: FxPro · FxPro Financial' in text
+    assert '0.42× / 1.50×' in text
+    # The unconfirmed stretch is counted, not listed...
+    assert '-7.73' not in text
+    assert '1 stretch armed and let go without confirming' in text
+    # ...and one click lists it, with its edge and the filter said OFF.
+    page.click('.monitor .an-toggle-unconfirmed')
+    text = page.text_content('.monitor .analysis')
+    assert '-7.73' in text
+    assert '2.10× / 1.50× (off)' in text
+    page.click('.monitor .an-toggle-unconfirmed')
+    assert '-7.73' not in page.text_content('.monitor .analysis')
+    assert page.errors == []
+
+
+def test_the_analysis_page_shows_the_notional_traded(page):
+    """Today, 7 days and 30 days, per ladder and in all - compact, the
+    exact figure and each leg in the cell's title, and a deal that could
+    not be priced flagged rather than dropped."""
+    page.errors.clear()
+    page.evaluate("""() => {
+        const s = window.MT5Trader.state;
+        s.open = ['monitor:'];
+        s.monitorTab = 'analysis';
+        const cell = (n, a, b, fills, lots, unpriced) => ({notional: n,
+            a: a, b: b, fills: fills, lots: lots, unpriced: unpriced || 0});
+        s.analysis = {ok: true, names: {'A|B': 'Oil basis', 'C|D': 'Gold'},
+          summary: {}, drawdown: {}, calibration: {}, shadow: {},
+          excursion: [], journal: [], signals: [], signal_tally: {},
+          notional: {
+            periods: [{key: 'today', label: 'Today'},
+                      {key: '7d', label: 'Last 7 days'},
+                      {key: '30d', label: 'Last 30 days'}],
+            rows: [
+              {pair_key: 'A|B', today: cell(1234567, 600000, 634567, 4, 2),
+               '7d': cell(9876543, 5e6, 4876543, 30, 15),
+               '30d': cell(45e6, 22e6, 23e6, 120, 60)},
+              {pair_key: 'C|D', today: cell(0, 0, 0, 0, 0),
+               '7d': cell(250000, 125000, 125000, 2, 1),
+               '30d': cell(250000, 125000, 125000, 3, 1, 1)}],
+            accounts: [
+              {account: 'CFI 19514405', today: cell(600000, 600000, 0, 2, 1),
+               '7d': cell(5e6, 5e6, 0, 15, 8), '30d': cell(22e6, 22e6, 0, 60, 30)}],
+            account_info: {'CFI 19514405': {login: 19514405,
+                                            broker: 'CFI Financial Group'}},
+            total: {today: cell(1234567, 600000, 634567, 4, 2),
+                    '7d': cell(10126543, 5125000, 5001543, 32, 16),
+                    '30d': cell(45250000, 22125000, 23125000, 123, 61, 1)}}};
+        s.analysisAt = Date.now();
+        window.MT5Trader.render();
+    }""")
+    page.wait_for_selector('.monitor .an-notional', timeout=WAIT)
+    text = page.text_content('.monitor .an-notional')
+    for word in ('Today', 'Last 7 days', 'Last 30 days', 'Oil basis', 'Gold',
+                 'All ladders', '1.23M', '9.88M', '45.00M', '250.00K',
+                 '4 deals'):
+        assert word in text, word
+    title = page.locator('.monitor .an-notional td[title]').first \
+        .get_attribute('title')
+    assert '1,234,567' in title and 'leg A 600,000' in title
+    # A ladder that traded nothing today shows a dash there, not 0.
+    gold = page.locator('.monitor .an-notional tr', has_text='Gold')
+    assert gold.locator('td').nth(1).text_content().strip() == '\u2014'
+    assert 'counted but not priced' in page.text_content('.monitor .analysis')
+    # Per ACCOUNT: the login and the broker it is at.
+    accounts = page.text_content('.monitor .an-notional-accounts')
+    assert 'CFI 19514405' in accounts and '#19514405' in accounts
+    assert 'CFI Financial Group' in accounts and '600.00K' in accounts
+    # Nothing priced at all is unmeasured: a dash, never a 0.
+    page.evaluate("""() => {
+        const s = window.MT5Trader.state;
+        s.analysis.notional.rows[1]['30d'] = {notional: 0, a: 0, b: 0,
+            fills: 3, lots: 1, unpriced: 3};
+        s.analysisAt = Date.now();
+        window.MT5Trader.render();
+    }""")
+    gold = page.locator('.monitor .an-notional tr', has_text='Gold')
+    assert gold.locator('td').nth(3).locator('b').text_content() == '\u2014'
+    # A day of the trader's choosing: the picker asks the page for it.
+    # `fill` fires the change itself: ONE reload each, waited for.
+    with page.expect_response(lambda r: '/api/analysis' in r.url,
+                              timeout=WAIT) as reply:
+        page.fill('.monitor .an-volume-from', '2026-11-03')
+    assert 'volume_from=2026-11-03' in reply.value.url
+    with page.expect_response(lambda r: '/api/analysis' in r.url,
+                              timeout=WAIT) as reply:
+        page.fill('.monitor .an-volume-to', '2026-11-05')
+    assert 'volume_from=2026-11-03' in reply.value.url
+    assert 'volume_to=2026-11-05' in reply.value.url
+    # Leave the page as found: the reload this asked for has landed and
+    # is not left to arrive in the next test's data, nor the day picked.
+    page.wait_for_timeout(200)
+    # ...and the focus off the picker: the pane is not rebuilt under a
+    # field being typed into, so a focused picker freezes it.
+    page.evaluate("() => { const s = window.MT5Trader.state;"
+                  " s.volumeFrom = ''; s.volumeTo = '';"
+                  " document.activeElement.blur(); }")
+    assert page.errors == []
+
+
+def test_the_monitor_takes_the_room_there_is(page):
+    """A flat 560px default left the bottom third of the screen as bare
+    desktop under a tab that is several screens long."""
+    page.evaluate("""() => {
+        window.localStorage.removeItem('mt5trader.windows.v1');
+        const s = window.MT5Trader.state;
+        s.open = ['monitor:'];
+        s.monitorTab = 'analysis';
+        window.MT5Trader.render();
+    }""")
+    page.wait_for_selector('.monitor .analysis', timeout=WAIT)
+    room = page.evaluate("""() => {
+        const w = document.querySelector('.window.monitor');
+        const d = document.getElementById('desktop');
+        return d.getBoundingClientRect().bottom -
+               w.getBoundingClientRect().bottom;
+    }""")
+    # Within one window's furniture of the foot of the desktop, not a
+    # third of the screen away.
+    assert 0 <= room < 120, room
+
+
+def test_the_z_trigger_count_is_on_the_page_with_its_threshold(page):
+    """'How many times did the z trigger' — split by side, with the
+    band it was counted against named rather than left to be guessed."""
+    page.errors.clear()
+    page.evaluate("""() => {
+        const s = window.MT5Trader.state;
+        s.open = ['monitor:'];
+        s.monitorTab = 'analysis';
+        s.analysis = {ok: true, names: {'A|B': 'Oil basis'},
+          summary: {}, drawdown: {}, calibration: {}, shadow: {},
+          excursion: [], journal: [], signals: [],
+          signal_tally: {armed: 9, triggered: 9, triggered_up: 6,
+                         triggered_down: 3, threshold_z: 2.5,
+                         peak_z: 3.41, trough_z: -2.88,
+                         blocked: 2, entered: 5, no_entry: 2, tp: 3, sl: 2,
+                         win_rate: 60.0, net_pnl: 410.0, live: 9,
+                         replayed: 0, priced: 5, settled: 5}};
+        s.analysisAt = Date.now();
+        window.MT5Trader.render();
+    }""")
+    page.wait_for_selector('.monitor .analysis .an-tiles', timeout=WAIT)
+    text = page.text_content('.monitor .analysis')
+    assert 'z triggered ±2.50σ' in text
+    assert '↑ above' in text and '↓ below' in text
+    assert 'Furthest z' in text and '3.41σ' in text
+    # The two sides add up to the total, on the screen as in the engine.
+    assert '9' in text and '6' in text and '3' in text
+    assert page.errors == []
+
+
+def test_two_ladders_that_disagree_name_no_band_on_the_tile(page):
+    """CONTROL. Printing either threshold would be wrong on half the
+    rows, so the tile names none."""
+    page.errors.clear()
+    page.evaluate("""() => {
+        const s = window.MT5Trader.state;
+        s.open = ['monitor:'];
+        s.monitorTab = 'analysis';
+        s.analysis = {ok: true, names: {}, summary: {}, drawdown: {},
+          calibration: {}, shadow: {}, excursion: [], journal: [],
+          signals: [],
+          signal_tally: {armed: 4, triggered: 4, triggered_up: 2,
+                         triggered_down: 2, threshold_z: null,
+                         peak_z: null, trough_z: null, blocked: 0,
+                         entered: 0, no_entry: 0, tp: 0, sl: 0,
+                         win_rate: null, net_pnl: null, live: 4,
+                         replayed: 0, priced: 0, settled: 0}};
+        s.analysisAt = Date.now();
+        window.MT5Trader.render();
+    }""")
+    page.wait_for_selector('.monitor .analysis .an-tiles', timeout=WAIT)
+    text = page.text_content('.monitor .analysis')
+    assert 'z triggered' in text and 'σ' not in text.split('Blocked')[0]
+    assert page.errors == []
+
+
+def test_a_derive_that_found_nothing_reads_as_a_sentence(page):
+    """The engine groups held-back reasons with their NUMBERS taken
+    out, writing '#' where they were. On a live desk that reached the
+    screen as 'edge filter: capture #x the cost, under the #x required
+    1' — which reads as a fault, and runs the count straight on
+    after the word 'required'."""
+    page.errors.clear()
+    page.evaluate("""() => {
+        const s = window.MT5Trader.state;
+        s.open = ['monitor:'];
+        s.monitorTab = 'analysis';
+        window.MT5Trader.render();
+    }""")
+    page.wait_for_selector('.monitor .an-derive', timeout=WAIT)
+    page.evaluate("""() => {
+        // An earlier test in this module leaves its own note behind,
+        // and it also says 'held back'.
+        window.MT5Trader.state.deriveNote = null;
+        window.MT5Trader.state.deriving = false;
+        window.MT5Trader.render();
+        window.__realFetch = window.fetch;
+        const json = (b) => Promise.resolve(new Response(JSON.stringify(b),
+            {status: 200, headers: {'Content-Type': 'application/json'}}));
+        window.fetch = function (url, options) {
+            const at = String(url);
+            if (at.indexOf('/api/command') >= 0) {
+                return json({ok: true, id: 'cmd1'});
+            }
+            if (at.indexOf('/api/result/') >= 0) {
+                return json({ok: true, data: {
+                    ok: true, days: 30, written: 0,
+                    pairs: {'A|B': {ok: true, derived: 0, replaced: 0}},
+                    held: {'edge filter: capture #x the cost, under the #x required': 1}}});
+            }
+            return window.__realFetch(url, options);
+        };
+    }""")
+    page.click('.monitor .an-derive')
+    for _ in range(40):
+        note = page.text_content('.monitor .an-derive-out')
+        if 'held back' in note:
+            break
+        page.wait_for_timeout(100)
+    note = page.text_content('.monitor .an-derive-out')
+    assert 'capture nx the cost, under the nx required (1)' in note
+    assert '#' not in note
+    assert 'required 1' not in note
+    page.evaluate('() => { window.fetch = window.__realFetch; }')
+    assert page.errors == []
+
+
+# -- market sessions -----------------------------------------------------------
+
+def _sessions_at(page, iso):
+    """Stand the sessions clock at `iso` (UTC) and repaint."""
+    page.evaluate("""(iso) => {
+        window.__quietMarketAlerts = false;
+        window.MT5Sessions.now = () => new Date(iso);
+        window.MT5Sessions.tick();
+    }""", iso)
+    return page.evaluate("(iso) => window.MT5Sessions.snapshot(new Date(iso))",
+                         iso)
+
+
+def _clear_session_alerts(page):
+    page.evaluate("""() => {
+        try { Object.keys(localStorage).filter(k => k.startsWith('mkt:'))
+                .forEach(k => localStorage.removeItem(k)); } catch (e) {}
+        document.getElementById('toasts').innerHTML = '';
+    }""")
+
+
+def _restore_sessions_clock(page):
+    page.evaluate("""() => {
+        window.MT5Sessions.now = () => new Date();
+        window.__quietMarketAlerts = true;
+        window.MT5Sessions.tick();
+        document.getElementById('toasts').innerHTML = '';
+        document.getElementById('mkt-panel').hidden = true;
+    }""")
+
+
+def test_the_strip_counts_down_to_the_four_markets(page):
+    open_ladder(page)
+    try:
+        # Wed 23:30 UTC = Thu 08:30 in Tokyo: it opens at 08:45.
+        snap = _sessions_at(page, '2026-11-18T23:30:00Z')
+        rows = {r['name']: r for r in snap['rows']}
+        assert list(rows) == ['Tokyo', 'Singapore/Shanghai', 'London',
+                              'New York']
+        assert rows['Tokyo']['tone'] == 'soon' and not rows['Tokyo']['open']
+        assert round(rows['Tokyo']['toOpen']) == 15
+        assert snap['headline'] == 'Next: Tokyo opens in 15m'
+        strip = page.text_content('#mkt-strip')
+        assert 'Tokyo Thu 08:30 · opens in 15m' in strip
+        assert page.locator('#mkt-strip .mkt-chip').count() == 4
+        assert page.locator('#mkt-strip .mkt-chip.soon').count() == 1
+        # Thu 14:40 UTC: New York (09:30 ET) opened 10 minutes ago,
+        # London is open.
+        snap = _sessions_at(page, '2026-11-19T14:40:00Z')
+        rows = {r['name']: r for r in snap['rows']}
+        assert rows['New York']['tone'] == 'hot'
+        assert rows['London']['tone'] == 'open'
+        assert snap['headline'] == ('New York opened 10m ago — expect '
+                                    'volatility')
+        assert 'JUST OPENED · settles in 4h 50m' in page.text_content(
+            '#mkt-strip')
+    finally:
+        _restore_sessions_clock(page)
+
+
+def test_new_york_daylight_saving_moves_the_open_by_itself(page):
+    """09:30 in New York is 14:30 UTC in November and 13:30 in July."""
+    open_ladder(page)
+    try:
+        summer = {r['name']: r for r in
+                  _sessions_at(page, '2026-07-15T13:35:00Z')['rows']}
+        assert summer['New York']['open'] and \
+            summer['New York']['tone'] == 'hot'
+        winter = {r['name']: r for r in
+                  _sessions_at(page, '2026-11-18T13:35:00Z')['rows']}
+        assert not winter['New York']['open']          # still 08:35 ET
+        assert round(winter['New York']['toOpen']) == 55
+    finally:
+        _restore_sessions_clock(page)
+
+
+def test_the_weekend_counts_to_monday(page):
+    open_ladder(page)
+    try:
+        # Saturday noon UTC: everything shut; Tokyo opens Monday 08:45
+        # JST, which is Sunday 23:45 UTC - 35h 45m away.
+        rows = {r['name']: r for r in
+                _sessions_at(page, '2026-11-21T12:00:00Z')['rows']}
+        assert not any(r['open'] for r in rows.values())
+        assert round(rows['Tokyo']['toOpen']) == 35 * 60 + 45
+    finally:
+        _restore_sessions_clock(page)
+
+
+def test_ten_minutes_before_an_open_a_pop_up_says_so_once(page):
+    open_ladder(page)
+    _clear_session_alerts(page)
+    try:
+        # Control: half an hour before London, too early - nothing said.
+        _sessions_at(page, '2026-11-19T07:30:00Z')
+        assert page.locator('#toasts .toast').count() == 0
+        # 8 minutes before London's 08:00: said.
+        _sessions_at(page, '2026-11-19T07:52:00Z')
+        page.wait_for_selector('#toasts .toast', timeout=WAIT)
+        assert 'London opens in 8m' in page.text_content('#toasts')
+        # ...and only once, however many seconds tick by.
+        _sessions_at(page, '2026-11-19T07:53:00Z')
+        assert page.locator('#toasts .toast').count() == 1
+    finally:
+        _clear_session_alerts(page)
+        _restore_sessions_clock(page)
+
+
+def test_ten_minutes_before_new_yorks_settlement_a_pop_up_says_so(page):
+    open_ladder(page)
+    _clear_session_alerts(page)
+    try:
+        # 14:30 ET is 19:30 UTC in November.
+        _sessions_at(page, '2026-11-19T19:25:00Z')
+        page.wait_for_selector('#toasts .toast', timeout=WAIT)
+        assert 'New York settles in 5m (14:30 local)' in page.text_content(
+            '#toasts')
+        # Control: London's close is not one it alerts on.
+        _clear_session_alerts(page)
+        _sessions_at(page, '2026-11-19T16:25:00Z')
+        assert page.locator('#toasts .toast').count() == 0
+    finally:
+        _clear_session_alerts(page)
+        _restore_sessions_clock(page)
+
+
+def test_sessions_opens_a_timeline_with_the_moment_marked(page):
+    open_ladder(page)
+    try:
+        _sessions_at(page, '2026-11-19T14:10:00Z')
+        assert page.evaluate(
+            "() => document.getElementById('mkt-panel').hidden") is True
+        page.click('#mkt-strip .mkt-more')
+        page.wait_for_selector('#mkt-panel .mkt-row', timeout=WAIT)
+        assert page.locator('#mkt-panel .mkt-row').count() == 4
+        assert page.locator('#mkt-panel .mkt-now').count() == 1
+        # New York's bar starts at 14:30 UTC in November (09:30 ET).
+        left = page.evaluate("""() => document.querySelectorAll(
+            '#mkt-panel .mkt-row')[3].querySelector('.mkt-bar').style.left""")
+        assert left.startswith('60.41'), left
+        page.click('#mkt-panel .mkt-close')
+        assert page.evaluate(
+            "() => document.getElementById('mkt-panel').hidden") is True
+    finally:
+        _restore_sessions_clock(page)
+
+
+# -- the Slippage page -----------------------------------------------------------
+
+def _slip_report(**over):
+    """A report as `/api/slippage` builds it, from the real report code."""
+    from mt5trader import slippage
+    from test_slippage_split import position
+    body = slippage.report([position(**over)], names={'OIL': 'USOIL|UKOIL'},
+                           window={'label': 'since Wed 18 Nov 16:55 broker '
+                                            'time', 'clock': 'broker',
+                                   'note': ''})
+    body['journal'] = {'fills': 4}
+    body['account_info'] = {'CFI': {'login': 19514405,
+                                    'broker': 'CFI Financial Markets'},
+                            'AC': {'login': 7001, 'broker': 'AC Markets'}}
+    return body
+
+
+def _show_slippage(page, report):
+    page.evaluate("""(report) => {
+        const s = window.MT5Trader.state;
+        s.open = ['monitor:']; s.monitorTab = 'slippage';
+        s.slippage = report; s.slippageAt = Date.now() + 60000;
+        window.MT5Trader.render();
+    }""", report)
+    page.wait_for_selector('.monitor .slip-cards', timeout=WAIT)
+
+
+def test_the_slippage_page_says_what_it_cost_and_where_it_came_from(page):
+    open_ladder(page)
+    try:
+        _show_slippage(page, _slip_report())
+        cards = page.text_content('.monitor .slip-cards')
+        assert '$10.00' in cards and '$2.00' in cards and '$8.00' in cards
+        assert '7.4%' in cards and '752 ms' in cards
+        bars = page.text_content('.monitor .slip-splits')
+        assert 'market moved while sending' in bars
+        assert 'broker fill' not in bars             # the broker cost nothing
+        pane = page.text_content('.monitor .pane')
+        assert '#19514405 · CFI Financial Markets' in pane
+        assert '#7001 · AC Markets' in pane
+        assert 'USOIL|UKOIL' in pane and '$124.30' in pane   # net P&L
+        # The full statistics are there, folded away.
+        assert page.evaluate(
+            "() => document.querySelector('.slip-detail').open") is False
+        assert 'Round turn' in pane and 'Entries by ladder' in pane
+        # EVERY FILL, in one line and then one row each: sent against
+        # filled, per leg, per end.
+        head = page.text_content('.monitor .slip-fills-head')
+        assert 'leg fills filled exactly at the price sent' in head
+        heads = page.locator('.monitor .slip-fills th').all_text_contents()
+        for word in ('Sent at', 'Filled at', 'Slip', 'bp', '$'):
+            assert word in heads, word
+        assert page.locator('.monitor .slip-fills tbody tr').count() >= 2
+    finally:
+        page.evaluate("""() => { const s = window.MT5Trader.state;
+            s.slippage = null; s.monitorTab = 'positions';
+            s.open = []; window.MT5Trader.render(); }""")
+
+
+def test_a_broker_that_filled_off_its_price_shows_as_the_broker(page):
+    open_ladder(page)
+    try:
+        _show_slippage(page, _slip_report(fill_b=91.999))
+        assert 'broker fill' in page.text_content('.monitor .slip-splits')
+        # Control: a leg with no send price is unmeasured, said in words.
+        report = _slip_report()
+        for row in report['rows']:
+            for end in ('entry', 'exit'):
+                row[end + '_broker_money'] = row[end + '_moved_money'] = None
+        report['split'] = {'entry': {'measured': 0},
+                           'exit': {'measured': 0}}
+        _show_slippage(page, report)
+        assert 'not measured' in page.text_content('.monitor .slip-splits')
+    finally:
+        page.evaluate("""() => { const s = window.MT5Trader.state;
+            s.slippage = null; s.monitorTab = 'positions';
+            s.open = []; window.MT5Trader.render(); }""")
+
+
+# -- profit % on margin --------------------------------------------------------
+
+def _open_position(**over):
+    leg = lambda side, price: {'side': side, 'volume': 1.0,
+                               'contract_size': 1000.0, 'price': price,
+                               'symbol': 'X', 'account': 'acct_a',
+                               'position_tickets': [], 'order_ticket': None}
+    base = {'position_id': 'PX', 'side': 'SELL', 'quantity': 2.0,
+            'entry_spread': 9.76, 'closing_spread': 9.90, 'net_pnl': -280.0,
+            'order_type': 'LIMIT', 'entry_slippage': 0.002,
+            'click_to_on_ms': 752.0, 'entry_margin': 1740.0,
+            'entry_margin_source': 'terminal',
+            'leg_a': leg('BUY', 82.0), 'leg_b': leg('SELL', 92.0)}
+    base.update(over)
+    return base
+
+
+def test_the_positions_tab_shows_profit_on_both_legs_margin(page):
+    open_ladder(page)
+    publisher = page.paths['publisher']
+    try:
+        publisher.positions = [_open_position()]
+        publisher.publish()
+        page.wait_for_function(
+            "() => (window.MT5Trader.state.snapshot.pairs['XAUUSD_|GC1226']"
+            ".positions || []).length === 1", timeout=WAIT)
+        page.evaluate("""() => { const s = window.MT5Trader.state;
+            s.open = ['monitor:']; s.monitorTab = 'positions';
+            window.MT5Trader.render(); }""")
+        page.wait_for_selector('.monitor tr[data-position="PX"]',
+                               timeout=WAIT)
+        row = page.text_content('.monitor tr[data-position="PX"]')
+        assert '-8.05%' in row and '$3,480.00' in row     # -280 / (1,740 x 2)
+        assert 'est.' not in row
+        # An estimated margin says so; no margin is a dash, never 0%.
+        publisher.positions = [_open_position(entry_margin_source='leverage')]
+        publisher.publish()
+        page.wait_for_function(
+            "() => (window.MT5Trader.state.snapshot.pairs['XAUUSD_|GC1226']"
+            ".positions || [{}])[0].entry_margin_source === 'leverage'",
+            timeout=WAIT)
+        page.evaluate("() => window.MT5Trader.render()")
+        page.wait_for_function(
+            "() => (document.querySelector('.monitor tr[data-position=\"PX\"]')"
+            " || {textContent: ''}).textContent.includes('est.')",
+            timeout=WAIT)
+        publisher.positions = [_open_position(entry_margin=None)]
+        publisher.publish()
+        page.wait_for_function(
+            "() => ((window.MT5Trader.state.snapshot.pairs['XAUUSD_|GC1226']"
+            ".positions || [{}])[0] || {}).entry_margin === null",
+            timeout=WAIT)
+        page.evaluate("() => window.MT5Trader.render()")
+        page.wait_for_function(
+            "() => !(document.querySelector('.monitor tr[data-position=\"PX\"]')"
+            " || {textContent: '%'}).textContent.includes('-8.05%')",
+            timeout=WAIT)
+        assert '0.00%' not in page.text_content(
+            '.monitor tr[data-position="PX"]')
+    finally:
+        publisher.positions = None
+        publisher.publish()
+        page.evaluate("""() => { const s = window.MT5Trader.state;
+            s.open = []; window.MT5Trader.render(); }""")
+
+
+def test_the_algo_window_says_the_pnl_as_a_share_of_margin(page):
+    open_ladder(page)
+    publisher = page.paths['publisher']
+    levels = page.evaluate(
+        """() => window.MT5Trader.state.snapshot
+             .pairs['XAUUSD_|GC1226'].rows.map(r => r.level)""")
+    held = dict(_combined_short(levels), net_pnl=-280.0, entry_margin=1740.0,
+                entry_margin_source='terminal')
+    publisher.algo = 'ALGO'
+    publisher.algo_block = _algo_block(state='IN_POSITION', signal=None,
+                                       positions=[held])
+    try:
+        publisher.publish()
+        page.wait_for_function(
+            "() => (document.querySelector('.window.algowin .aw-signal')"
+            " || {textContent: ''}).textContent.includes('margin)')",
+            timeout=WAIT)
+        assert '(-8.05% margin)' in page.text_content(
+            '.window.algowin .aw-signal')
+        # Control: no margin priced, no share shown.
+        held['entry_margin'] = None
+        publisher.publish()
+        page.wait_for_function(
+            "() => !(document.querySelector('.window.algowin .aw-signal')"
+            " || {textContent: 'margin)'}).textContent.includes('margin)')",
             timeout=WAIT)
     finally:
         publisher.algo = 'NONE'
         publisher.algo_block = None
+        publisher.publish()
+
+
+# -- the Analysis tab: capital managed ------------------------------------------
+
+def test_the_analysis_page_reads_trades_against_the_capital_managed(page):
+    """A box for the capital the trader manages, saved as the
+    CAPITAL_MANAGED setting; return on capital and capital used in the
+    summary, and per trade the capital used, the exposure and the return
+    on capital beside the return on margin."""
+    page.errors.clear()
+    page.evaluate("""() => {
+        const s = window.MT5Trader.state;
+        s.open = ['monitor:'];
+        s.monitorTab = 'analysis';
+        delete s.capitalManaged;
+        const leg = {side: 'BUY', entry: 1.0};
+        s.analysis = {ok: true, names: {'A|B': 'USOIL vs UKOIL'},
+          summary: {count: 1, closed: 1, net_pnl: 70, wins: 1, losses: 0,
+                    win_rate: 1, return_on_margin: 40, margin_trades: 1,
+                    capital: 3500, return_on_capital: 2,
+                    capital_used_avg: 5, capital_used_max: 5},
+          drawdown: {}, calibration: {}, shadow: {}, excursion: [],
+          signals: [], signal_tally: {},
+          journal: [{pair_key: 'A|B', side: 'BUY', source: 'ALGO',
+                     quantity: 3, closed_at: Date.now() / 1000, pnl: 70,
+                     cum_pnl: 70, leg_a: leg, leg_b: leg, exit: {},
+                     margin: 175, notional: 3500, pct_margin: 40,
+                     pct_notional: 2, pct_capital: 2,
+                     pct_capital_used: 5, exposure: 1}]};
+        s.analysisAt = Date.now();
+        window.MT5Trader.render();
+    }""")
+    page.wait_for_selector('.monitor .an-capital', timeout=WAIT)
+    assert page.locator('.monitor .an-capital').input_value() == '3500'
+    tiles = page.text_content('.monitor .an-tiles')
+    assert 'Return on capital' in tiles and '+2.00%' in tiles
+    assert 'Capital used' in tiles and '5.0%' in tiles
+    table = page.locator('.monitor table.an-table', has_text='% on capital')
+    heads = table.locator('th').all_text_contents()
+    for word in ('Capital used', 'Notional value', 'Net % on capital',
+                 'Net % on margin', 'Net % of notional'):
+        assert word in heads, word
+    assert 'Exposure' not in heads
+    row = table.locator('tbody tr').first.text_content()
+    assert '5.0%' in row and '3,500' in row and '+2.00%' in row
+    # Typing a capital saves it as the setting.
+    box = page.locator('.monitor .an-capital')
+    box.fill('5000')
+    box.press('Enter')
+    box.evaluate('b => b.blur()')
+    for _ in range(50):
+        saved = json.load(open(page.paths['config'], encoding='utf-8'))
+        if (saved.get('settings') or {}).get('CAPITAL_MANAGED') == 5000:
+            break
+        time.sleep(0.1)
+    assert saved['settings']['CAPITAL_MANAGED'] == 5000
+    assert page.errors == []
+
+
+def test_tidy_tiles_the_desk_edge_to_edge(page):
+    """Tidy lays the desk out in one click: ladders full height on the
+    left, the Algo window beside them with the Trading Monitor under it,
+    the chart and the fair window stacked down the right - every window
+    touching its neighbour, the desk filled, and saved like a layout
+    made by hand. Shift-Tidy (the control) is the plain row."""
+    open_ladder(page)
+    publisher = page.paths['publisher']
+    publisher.algo = 'ALGO'
+    publisher.algo_block = _algo_block()
+    key = 'XAUUSD_|GC1226'
+    write_chart_history(page, key, 15)
+    try:
+        publisher.publish()
+        page.wait_for_selector('.window.algowin', timeout=WAIT)
+        page.evaluate("""(key) => { window.MT5Trader.openPanel('monitor:');
+            window.MT5Trader.openPanel('chart:' + key);
+            window.MT5Trader.showFairWindow(key, true); }""", key)
+        page.wait_for_selector('.window.fairwin', timeout=WAIT)
+        page.wait_for_selector('.window.chartwin', timeout=WAIT)
+        page.errors.clear()
+        page.click('#tidy')
+        page.wait_for_timeout(300)
+        box = {name: page.locator(sel).first.bounding_box() for name, sel in (
+            ('ladder', '.window.ladder'), ('algo', '.window.algowin'),
+            ('monitor', '.window.monitor'), ('chart', '.window.chartwin'),
+            ('fair', '.window.fairwin'))}
+        desk = page.locator('#desktop').bounding_box()
+        near = lambda a, b: abs(a - b) <= 4
+        right = lambda b: b['x'] + b['width']
+        bottom = lambda b: b['y'] + b['height']
+        # Ladder on the left, full height.
+        assert near(box['ladder']['x'], desk['x'])
+        assert box['ladder']['height'] >= desk['height'] - 12
+        # The Algo window beside it, the Monitor under it, same column.
+        assert near(box['algo']['x'], right(box['ladder']))
+        assert near(box['monitor']['x'], box['algo']['x'])
+        assert near(box['monitor']['y'], bottom(box['algo']))
+        assert near(bottom(box['monitor']), bottom(box['ladder']))
+        # Chart and fair window stacked down the right, to the bottom.
+        assert near(box['chart']['x'], right(box['algo']))
+        assert near(box['fair']['x'], box['chart']['x'])
+        # ...and as wide as the column: no cap leaves a gap beside it.
+        assert near(box['fair']['width'], box['chart']['width'])
+        assert near(box['fair']['y'], bottom(box['chart'])) or \
+            near(box['chart']['y'], bottom(box['fair']))
+        assert near(max(bottom(box['chart']), bottom(box['fair'])),
+                    bottom(box['ladder']))
+        # Saved like a layout made by hand.
+        saved = page.evaluate(
+            "() => JSON.parse(localStorage.getItem('mt5trader.windows.v1'))")
+        assert saved['monitor:']['auto'] is False
+        assert page.errors == []
+        # Control - Shift-Tidy: the plain row, nothing floating.
+        tidy(page)
+        assert page.locator('.window.floating').count() == 0
+    finally:
+        page.evaluate("""(key) => { const t = window.MT5Trader;
+            t.closePanel('monitor:'); t.closePanel('chart:' + key);
+            t.showFairWindow(key, false); }""", key)
+        publisher.algo = 'NONE'
+        publisher.algo_block = None
+        publisher.publish()
+        tidy(page)
+
+
+def test_the_monitor_maximizes_and_never_hides_a_confirmation(page):
+    """The Trading Monitor's own button fills the desk; the same again
+    (or a double-click on the title bar) puts it back. Maximized, it
+    stays UNDER the confirmation an order asks - a full-screen Monitor
+    must never hide the question."""
+    open_ladder(page)
+    page.evaluate("() => window.MT5Trader.openPanel('monitor:')")
+    page.wait_for_selector('.window.monitor .winbtn.max', timeout=WAIT)
+    # The Monitor to the front, as a trader's click on it would: a
+    # floating window an earlier test left over it would otherwise take
+    # the click meant for its button.
+    # A floating fair window an earlier test left would sit over the
+    # Monitor's title bar and take the click meant for its button; the
+    # stacking is re-applied from the saved layout on every redraw, so
+    # it is closed here rather than out-stacked.
+    page.evaluate(
+        "() => window.MT5Trader.showFairWindow('XAUUSD_|GC1226', false)")
+    page.wait_for_selector('.window.fairwin', state='detached', timeout=WAIT)
+    try:
+        before = page.locator('.window.monitor').bounding_box()
+        page.click('.window.monitor .winbtn.max')
+        page.wait_for_selector('.window.monitor.maximized', timeout=WAIT)
+        desk = page.locator('#desktop').bounding_box()
+        box = page.locator('.window.monitor').bounding_box()
+        assert abs(box['y'] - desk['y']) <= 2
+        assert abs((box['y'] + box['height']) -
+                   (desk['y'] + desk['height'])) <= 2
+        assert box['width'] >= desk['width'] - 12
+        # Kept across a redraw.
+        page.evaluate("() => window.MT5Trader.render()")
+        assert page.locator('.window.monitor.maximized').count() == 1
+        # A confirmation opened now is ON TOP of the maximized Monitor.
+        page.evaluate("""() => window.MT5Trader.ask('Cross both legs now?',
+            'test', 'Send', () => {})""")
+        page.wait_for_selector('#modal:not(.hidden)', timeout=WAIT)
+        on_top = page.evaluate("""() => {
+            const b = document.getElementById('modal-confirm')
+                .getBoundingClientRect();
+            const hit = document.elementFromPoint(b.x + b.width / 2,
+                                                  b.y + b.height / 2);
+            return hit && hit.id === 'modal-confirm'; }""")
+        assert on_top, 'the maximized Monitor covered the confirmation'
+        page.click('#modal-cancel')
+        # Control: a double-click on the title bar restores it, to the
+        # size and place it had.
+        page.dblclick('.window.monitor .titlebar .title')
+        page.wait_for_selector('.window.monitor:not(.maximized)',
+                               timeout=WAIT)
+        after = page.locator('.window.monitor').bounding_box()
+        assert abs(after['width'] - before['width']) <= 2
+        assert abs(after['x'] - before['x']) <= 2
+        assert page.errors == []
+    finally:
+        page.evaluate("""() => { const s = window.MT5Trader.state;
+            s.maximized = {}; window.MT5Trader.closePanel('monitor:'); }""")
+
+
+def _sizing_tab(page):
+    page.evaluate("""() => { const t = window.MT5Trader;
+        t.openPanel('monitor:'); t.state.monitorTab = 'sizing';
+        t.state.sizing = null; t.render(); }""")
+    page.wait_for_selector('.monitor .sz', timeout=WAIT)
+
+
+def test_the_sizing_tab_works_a_capital_through_on_mt5s_figures(page):
+    """The Sizing tab, for MT5: one ladder's margin per spread (as the
+    terminals price it), k and commission per lot, worked through for
+    each capital level. No OKX fee tiers, maker/taker or funding."""
+    open_ladder(page)
+    publisher = page.paths['publisher']
+    try:
+        # Unmeasured is not zero: without MT5's margin there is no sheet.
+        publisher.exits = None
+        publisher.publish()
+        _sizing_tab(page)
+        page.wait_for_selector('.monitor .sz-missing', timeout=WAIT)
+        assert 'has not priced the margin' in page.text_content(
+            '.monitor .sz-missing')
+        assert page.locator('.monitor .sz-table').count() == 0
+        # Control: with the margin priced, the sheet is drawn.
+        publisher.exits = {'margin_per_spread': 1000.0,
+                           'margin_source': 'terminal'}
+        publisher.pair_extra = {'commission_per_spread': 10.0,
+                                'spread_units': 1000.0}
+        publisher.publish()
+        page.evaluate("() => window.MT5Trader.render()")
+        page.wait_for_selector('.monitor .sz-table', timeout=WAIT)
+        # $5k ... $10M: 2 + 8 + 3 + 38 rows.
+        assert page.locator('.monitor .sz-table tbody tr').count() == 51
+        # The arithmetic, at $100k: 60% in margin = $60k = 60 spreads;
+        # $60,000 a point; commission 60 x $10 = $600; target 1.5% of
+        # margin = $900; stop 1.5% of capital = $1,500.
+        r = page.evaluate("""() => { const t = window.MT5Trader;
+            return t.sizingRow(100000, {win: 65, perDay: 3, freePct: 40,
+              target: 1.5, targetBase: 'margin', stop: 1.5,
+              stopBase: 'capital'}, t.sizingMarket()); }""")
+        assert r['spreads'] == 60 and r['point'] == 60000
+        assert r['fees'] == 600 and r['target'] == 900 and r['stop'] == 1500
+        assert abs(r['targetPts'] - 0.025) < 1e-9       # (900 + 600) / 60k
+        assert abs(r['stopPts'] - 0.015) < 1e-9         # (1500 - 600) / 60k
+        assert abs(r['breakEven'] - 62.5) < 1e-9        # 1500 / 2400
+        assert abs(r['month'] - 5400) < 1e-6            # (585 - 525) x 90
+        summary = page.text_content('.monitor .sz-sum')
+        assert '60 spread(s)' in summary and "MT5’s own" in summary
+        # MT5's words: commission per lot, swap - not OKX's.
+        text = page.text_content('.monitor .sz')
+        for word in ('Commission / trade', 'Lots A / B', 'swap'):
+            assert word in text, word
+        for word in ('VIP', 'Maker', 'AED', 'funding', 'Leverage'):
+            assert word not in text, word
+        # A win rate button re-works the month.
+        page.click('.monitor .sz-win[data-win="55"]')
+        page.wait_for_selector('.monitor .sz-win.on[data-win="55"]',
+                               timeout=WAIT)
+        assert 'at 55%' in page.text_content('.monitor .sz-sum')
+        # The print sheet carries the ladder and the table.
+        sheet = page.evaluate("() => window.MT5Trader.sizingSheetHtml()")
+        assert 'Position Sizing Sheet' in sheet and 'sz-table' in sheet
+        assert 'Ladder' in sheet
+        assert page.errors == []
+    finally:
+        publisher.exits = None
+        publisher.pair_extra = {}
+        publisher.publish()
+        page.evaluate("""() => { const t = window.MT5Trader;
+            t.state.sizing = null; t.state.monitorTab = 'positions';
+            t.closePanel('monitor:'); }""")
+
+
+def _costs_analysis(page, capital_source='set', capital=10000):
+    # Away from any field first: the pane is - rightly - not redrawn
+    # under a cursor, and these tests share one page. Leaving a field
+    # can save it and reload the record, so let that land BEFORE the
+    # test's own record goes in.
+    page.evaluate("() => document.activeElement && "
+                  "document.activeElement.blur()")
+    page.wait_for_timeout(600)
+    page.evaluate("""([source, capital]) => {
+        const s = window.MT5Trader.state;
+        s.open = ['monitor:'];
+        s.monitorTab = 'analysis';
+        delete s.capitalManaged;
+        s.analysisPnl = 'show';
+        const leg = {side: 'BUY', entry: 1.0};
+        s.analysis = {ok: true, names: {'A|B': 'USOIL vs UKOIL'},
+          summary: {count: 2, closed: 2, net_pnl: 30, wins: 1, losses: 1,
+                    capital: capital, capital_source: source},
+          drawdown: {}, calibration: {}, shadow: {}, signals: [],
+          signal_tally: {},
+          excursion: [{trade_no: 7, pair_key: 'A|B', side: 'SELL',
+                       closed_at: Date.now() / 1000, mae: 50, mfe: 200,
+                       pnl: 120, margin: 1000, utilisation_pct: 60}],
+          cost_tally: {round_trip: 63.75, bid_ask: 50, bid_ask_trades: 2,
+                       commission: 12, fee: 0.5, swap: 1.25, measured: 1,
+                       deals: 4, estimated: 1, trades: 2},
+          journal: [
+            {trade_no: 7, pair_key: 'A|B', side: 'SELL', source: 'ALGO',
+             quantity: 1, closed_at: Date.now() / 1000, pnl: 120,
+             cum_pnl: 30, leg_a: leg, leg_b: leg, exit: {},
+             notional: 160000, bid_ask: 40, bid_ask_points: 0.04,
+             commission: 6, fee: 0.5, swap: 1.25, costs_source: 'MT5',
+             deals: 4, round_trip: 47.75},
+            {trade_no: 6, pair_key: 'A|B', side: 'BUY', source: 'MANUAL',
+             quantity: 1, closed_at: Date.now() / 1000 - 60, pnl: -90,
+             cum_pnl: -90, leg_a: leg, leg_b: leg, exit: {},
+             bid_ask: 10, commission: 6, swap: null,
+             costs_source: 'estimate', deals: 0, round_trip: null}]};
+        // An hour ahead: the tab's own refresh must not replace this
+        // with the real record while the test reads it.
+        s.analysisAt = Date.now() + 3600e3;
+        window.MT5Trader.render();
+    }""", [capital_source, capital])
+    page.wait_for_selector('.monitor .an-cost-tally', timeout=WAIT)
+
+
+def test_the_journal_says_what_each_round_trip_cost_on_mt5(page):
+    """For MT5 - no maker / taker - each trade's bid-ask, the commission
+    and swap MT5 booked on its deals, and the round trip, with Trade no;
+    the tally under it; MAE / MFE on the capital and on the margin."""
+    page.errors.clear()
+    try:
+        _costs_analysis(page)
+        table = page.locator('.monitor table.an-table', has=page.locator(
+            'th', has_text='Round trip'))
+        heads = table.locator('th').all_text_contents()
+        for word in ('Trade no', 'Bid-ask', 'Commission', 'Swap',
+                     'Round trip'):
+            assert word in heads, word
+        for word in ('Maker', 'Taker', 'Fills A/B'):
+            assert not any(word in h for h in heads), word
+        rows = []
+        for _ in range(50):
+            rows = page.evaluate("""() => {
+                const th = [...document.querySelectorAll(
+                    '.monitor table.an-table th')].find(
+                    h => h.textContent === 'Round trip');
+                return th ? [...th.closest('table').querySelectorAll(
+                    'tbody tr')].map(r => r.textContent) : []; }""")
+            if len(rows) >= 2:
+                break
+            time.sleep(0.1)
+        first, second = rows[:2]
+        assert first.startswith('#7')
+        assert '$40.00' in first and '$6.50' in first      # 6 + fee 0.50
+        assert '$1.25' in first and '$47.75' in first
+        assert '~$6.00' in second                           # the estimate
+        tally = page.text_content('.monitor .an-cost-tally')
+        assert 'Round trip costs' in tally and '$63.75' in tally
+        assert 'already in the P&L' in tally
+        assert '1 trade(s) estimated' in tally
+        excursion = page.locator('.monitor table.an-table',
+                                 has_text='MAE % capital')
+        row = excursion.locator('tbody tr').first.text_content()
+        assert row.startswith('#7')
+        assert '\u22120.50%' in row and '\u22125.00%' in row  # 50 on 10k, 1k
+        assert '+2.00%' in row and '+20.00%' in row         # 200 on 10k, 1k
+        assert page.errors == []
+        # Masked: the costs are dots too - money says the size.
+        page.evaluate("""() => { window.MT5Trader.state.analysisPnl = 'mask';
+            window.MT5Trader.render(); }""")
+        tally = page.text_content('.monitor .an-cost-tally')
+        assert '$63.75' not in tally and '\u2022' in tally
+    finally:
+        page.evaluate("""() => { const s = window.MT5Trader.state;
+            s.analysisPnl = 'show'; s.analysis = null;
+            s.monitorTab = 'positions'; }""")
+
+
+def test_nothing_typed_the_capital_box_shows_the_account_balance(page):
+    page.errors.clear()
+    try:
+        _costs_analysis(page, 'balance', 123456)
+        box = page.locator('.monitor .an-capital')
+        assert box.input_value() == ''                    # not a setting
+        assert box.get_attribute('placeholder') == '123,456'
+        assert '= account balance' in page.text_content('.monitor .an-bar')
+        # Control: a typed capital is the value, and says nothing more.
+        _costs_analysis(page, 'set', 5000)
+        assert page.locator('.monitor .an-capital').input_value() == '5000'
+        assert '= account balance' not in page.text_content(
+            '.monitor .an-bar')
+        assert page.errors == []
+    finally:
+        page.evaluate("""() => { const s = window.MT5Trader.state;
+            s.analysis = null; s.monitorTab = 'positions'; }""")
+
+
+# -- the Qty in money ----------------------------------------------------------
+
+def _qty_unit(page, unit):
+    page.select_option('.ladder .qty-unit', unit)
+    page.wait_for_function(
+        "u => window.MT5Trader.qtyUnit(Object.keys("
+        "window.MT5Trader.state.snapshot.pairs)[0]) === u", arg=unit,
+        timeout=WAIT)
+
+
+def _keypad_text(page):
+    return [t.strip() for t in page.locator(
+        '.ladder .keypad .qty:not(.clr)').all_text_contents()]
+
+
+def test_the_qty_can_be_typed_in_margin_dollars(page):
+    """$ margin: the keypad is 1K ... 100K, and a click sends the
+    SPREADS that money buys on MT5's own margin for THAT direction,
+    rounded down - $5,000 is 2.5 spreads to buy, 2 to sell."""
+    open_ladder(page)
+    publisher = page.paths['publisher']
+    try:
+        publisher.pair_extra = {'margin_per_spread_buy': 2000.0,
+                                'margin_per_spread_sell': 2500.0}
+        publisher.publish()
+        _qty_unit(page, 'margin')
+        assert _keypad_text(page) == ['1K', '5K', '10K', '50K', '100K']
+        page.click('.ladder .keypad .qty:has-text("5K")')
+        page.wait_for_function(
+            "() => document.querySelector('.ladder .buy-touch').textContent"
+            ".startsWith('BUY 2.5')", timeout=WAIT)
+        buy = page.text_content('.ladder .buy-touch')
+        assert 'margin' in buy and '5,000' in buy
+        assert page.text_content('.ladder .sell-touch').startswith('SELL 2')
+        before = command_count(page)
+        page.click('.ladder .buy-touch')
+        assert wait_for_commands(page, before + 1) == before + 1
+        assert last_command(page)['payload']['quantity'] == 2.5
+        page.click('.ladder .sell-touch')
+        assert wait_for_commands(page, before + 2) == before + 2
+        assert last_command(page)['payload']['quantity'] == 2.0
+        assert page.errors == []
+    finally:
+        _qty_unit(page, 'spreads')
+        publisher.pair_extra = {}
+        publisher.publish()
+
+
+def test_CONTROL_in_spreads_the_keypad_is_what_it_always_was(page):
+    open_ladder(page)
+    _qty_unit(page, 'spreads')
+    assert _keypad_text(page) == ['1', '5', '10', '50', '100']
+    page.click('.ladder .keypad .qty[data-qty="5"]')
+    before = command_count(page)
+    page.click('.ladder .buy-touch')
+    assert wait_for_commands(page, before + 1) == before + 1
+    assert last_command(page)['payload']['quantity'] == 5
+    page.click('.ladder .keypad .qty.clr')
+
+
+def test_unpriced_margin_is_refused_never_sent_at_another_size(page):
+    """MT5 has not priced the margin: the click is REFUSED in words -
+    not sent at the ladder's default, which is a different size."""
+    open_ladder(page)
+    publisher = page.paths['publisher']
+    try:
+        publisher.pair_extra = {'margin_per_spread_buy': None,
+                                'margin_per_spread_sell': None}
+        publisher.publish()
+        _qty_unit(page, 'margin')
+        page.click('.ladder .keypad .qty:has-text("5K")')
+        page.wait_for_function(
+            "() => document.querySelector('.ladder .buy-touch').textContent"
+            ".includes('no size')", timeout=WAIT)
+        before = command_count(page)
+        page.click('.ladder .buy-touch')
+        page.wait_for_timeout(300)
+        assert command_count(page) == before                 # nothing sent
+        assert 'not priced the margin' in page.text_content('#toasts')
+        # Control: priced, the same click goes.
+        publisher.pair_extra = {'margin_per_spread_buy': 2000.0,
+                                'margin_per_spread_sell': 2500.0}
+        publisher.publish()
+        page.wait_for_function(
+            "() => document.querySelector('.ladder .buy-touch').textContent"
+            ".startsWith('BUY 2.5')", timeout=WAIT)
+        page.click('.ladder .buy-touch')
+        assert wait_for_commands(page, before + 1) == before + 1
+        assert last_command(page)['payload']['quantity'] == 2.5
+    finally:
+        _qty_unit(page, 'spreads')
+        publisher.pair_extra = {}
+        publisher.publish()
+
+
+def test_notional_dollars_are_both_legs_lots_contract_and_price(page):
+    out = page.evaluate("""() => window.MT5Trader.moneyToSpreads(
+        {contract_a: 1000, contract_b: 1000, clip_lots_a: 1,
+         clip_lots_b: 1, market: {leg_a_mid: 60, leg_b_mid: 66}},
+        'BUY', 1000000, 'notional')""")
+    # One spread = 1,000 x 60 + 1,000 x 66 = $126,000: $1M is 7.93.
+    assert out['per'] == 126000 and out['spreads'] == 7.93
+    none = page.evaluate("""() => window.MT5Trader.moneyToSpreads(
+        {contract_a: 1000, contract_b: 1000, market: {}},
+        'BUY', 1000000, 'notional')""")
+    assert 'not known' in none['reason']
+
+
+
+# -- the Algo window: expiry, leverage, beta, 0.10, round trip, prices ------
+
+def _algo_window_text(page, extra, selector, block=None, ready=None):
+    """The Algo window's `selector` text for published pair fields and
+    Algo block. `ready`: a JS condition on that text to wait for."""
+    open_ladder(page)
+    publisher = page.paths['publisher']
+    was = dict(publisher.pair_extra)
+    publisher.algo = 'ALGO'
+    publisher.algo_block = block or _algo_block()
+    publisher.pair_extra.update(extra)
+    try:
+        publisher.publish()
+        page.wait_for_selector('.window.algowin ' + selector, timeout=WAIT)
+        page.evaluate('() => { if (document.activeElement) '
+                      '{ document.activeElement.blur(); } '
+                      'window.MT5Trader.render(); }')
+        if ready:
+            page.wait_for_function(
+                "([sel, word]) => (document.querySelector('.window.algowin ' "
+                "+ sel) || {textContent: ''}).textContent.includes(word)",
+                arg=[selector, ready], timeout=WAIT)
+        return page.locator('.window.algowin ' + selector).first \
+            .text_content()
+    finally:
+        publisher.pair_extra.clear()
+        publisher.pair_extra.update(was)
+        publisher.algo = 'NONE'
+        publisher.algo_block = None
+        publisher.publish()
+        page.wait_for_function(
+            "() => !document.querySelector('.window.algowin')", timeout=WAIT)
+
+
+def _algo_leg_expiries(page, expiry, positions=None):
+    """[(text, red)] of the Algo window's expiry lines, and the title's
+    badge (hidden, text)."""
+    open_ladder(page)
+    publisher = page.paths['publisher']
+    was = dict(publisher.pair_extra)
+    publisher.algo = 'ALGO'
+    publisher.algo_block = _algo_block()
+    publisher.pair_extra['leg_expiry'] = expiry
+    if positions is not None:
+        publisher.pair_extra['positions'] = positions
+    try:
+        publisher.publish()
+        page.wait_for_selector('.window.algowin .aw-legs', timeout=WAIT)
+        page.wait_for_function(
+            "(n) => document.querySelectorAll('.window.algowin .aw-leg-exp')"
+            ".length === n", arg=sum(1 for leg in ('a', 'b')
+                                     if (expiry.get(leg) or {}).get('date')),
+            timeout=WAIT)
+        page.evaluate('() => { if (document.activeElement) '
+                      '{ document.activeElement.blur(); } '
+                      'window.MT5Trader.render(); }')
+        lines = page.evaluate("""() => Array.from(document.querySelectorAll(
+            '.window.algowin .aw-leg-exp')).map(n => [n.textContent,
+            n.classList.contains('expiring')])""")
+        badge = page.evaluate("""() => {
+            const b = document.querySelector('.window.algowin .aw-expiry');
+            return b ? [b.hidden, b.textContent] : [true, ''];
+        }""")
+        return lines, badge
+    finally:
+        publisher.pair_extra.clear()
+        publisher.pair_extra.update(was)
+        publisher.algo = 'NONE'
+        publisher.algo_block = None
+        publisher.publish()
+        page.wait_for_function(
+            "() => !document.querySelector('.window.algowin')", timeout=WAIT)
+
+
+def test_a_leg_inside_ten_days_is_red_in_the_algo_window_and_title(page):
+    """FxPro made #UKOil_F27 close-only before its date, and the Algo
+    kept failing 10044. A leg inside the warning stands out, says what
+    to do, and the window's title says EXPIRES."""
+    lines, badge = _algo_leg_expiries(page, {
+        'warn_days': 10, 'warning': 'leg B GC1226 expires in 7 days',
+        'a': {'date': '2026-12-21', 'days_left': 18, 'source': 'MT5',
+              'symbol': 'XAUUSD_'},
+        'b': {'date': '2026-12-10', 'days_left': 7, 'source': 'typed',
+              'symbol': 'GC1226'}})
+    (a, a_red), (b, b_red) = lines
+    assert b == ('expires 10 Dec 2026 · 7 days left — roll before '
+                 'entering'), b
+    assert b_red
+    assert badge == [False, 'EXPIRES 7d'], badge
+    # CONTROL: 18 days out is outside the warning - plain, no advice.
+    assert a == 'expires 21 Dec 2026 · 18 days left', a
+    assert not a_red
+
+
+def test_CONTROL_no_leg_inside_the_warning_no_title_badge(page):
+    lines, badge = _algo_leg_expiries(page, {
+        'warn_days': 10, 'warning': None,
+        'a': {'date': None, 'days_left': None, 'symbol': 'XAUUSD_'},
+        'b': {'date': '2027-01-20', 'days_left': 48, 'source': 'MT5',
+              'symbol': 'GC1226'}})
+    # A spot leg (no expiry) shows nothing at all.
+    assert lines == [['expires 20 Jan 2027 · 48 days left', False]]
+    assert badge[0] is True
+
+
+def test_the_expiry_line_counts_the_open_positions_and_says_EXPIRED(page):
+    html = page.evaluate("""() => window.MT5Trader.legExpiryHtml('B',
+        {date: '2026-12-01', days_left: -2, symbol: 'GC1226'}, 10, 2)""")
+    assert 'expiring' in html and 'EXPIRED 1 Dec 2026' in html
+    assert '2 positions open: close or roll' in html
+    # CONTROL: outside the warning, the open positions are not mentioned.
+    calm = page.evaluate("""() => window.MT5Trader.legExpiryHtml('B',
+        {date: '2027-01-20', days_left: 48, symbol: 'GC1226'}, 10, 2)""")
+    assert 'class="aw-leg-exp"' in calm and 'position' not in calm
+
+
+def test_the_algo_window_shows_the_trades_leverage(page):
+    """Leverage = both legs' value / MT5's margin, the dearer side:
+    1 x 100 x 4292 + 1 x 100 x 4351 = 864,300 over 17,286 = 50.0x."""
+    open_ladder(page)
+    market = page.evaluate("""() => window.MT5Trader.state.snapshot
+        .pairs['XAUUSD_|GC1226'].market""")
+    market = dict(market, leg_a_mid=4292.0, leg_b_mid=4351.0)
+    notional = 100 * 4292.0 + 100 * 4351.0
+    extra = {'market': market, 'contract_a': 100.0, 'contract_b': 100.0,
+             'clip_lots_a': 1.0, 'clip_lots_b': 1.0,
+             'margin_per_spread_buy': notional / 60,
+             'margin_per_spread_sell': notional / 50}
+    text = _algo_window_text(page, extra, '.aw-filters', ready='Leverage')
+    assert 'Leverage50.0x' in text.replace(' ', ''), text
+    # CONTROL: MT5 has not priced the margin - a dash, never a guess.
+    extra['margin_per_spread_sell'] = None
+    text = _algo_window_text(page, extra, '.aw-filters', ready='Leverage')
+    assert 'Leverage—' in text.replace(' ', ''), text
+
+
+def test_the_algo_window_shows_beta_and_what_a_tenth_of_spread_is_worth(page):
+    """Beta, and 0.10 of spread in money: k 100 x 0.10 = $10 per Qty,
+    $30 at the Algo's 3 Qty."""
+    block = _algo_block()
+    block['filters']['qty'] = 3
+    text = _algo_window_text(page, {'hedge_ratio': 0.0188,
+                                    'spread_units': 100.0},
+                             '.aw-stats', block=block, ready='0.10 move')
+    flat = text.replace(' ', '')
+    assert 'Beta(β)0.0188' in flat, text
+    assert '$10.00/Qty·$30.00at3.00Qty' in flat, text
+    # CONTROL: k unknown - a dash, never $0.00.
+    block = _algo_block()
+    block['filters']['qty'] = 3
+    text = _algo_window_text(page, {'hedge_ratio': 0.0188,
+                                    'spread_units': None},
+                             '.aw-stats', block=block, ready='0.10 move')
+    assert '0.10move—' in text.replace(' ', ''), text
+
+
+def test_the_round_trip_is_broken_down_one_row_each(page):
+    """$3 round trip at k 100 x 1 Qty = 0.03 points; commission and
+    bid-ask on rows of their own."""
+    text = _algo_window_text(page, {'spread_units': 100.0}, '.aw-filters',
+                             ready='Round trip')
+    flat = text.replace(' ', ' ')
+    assert 'Round trip$3.00 · 0.03 pts' in flat, text
+    assert 'Commission$1.00' in flat.replace(' ', '') and 'Bid-ask' in flat
+    # CONTROL: no slippage allowance set - no row for it.
+    assert 'Slippage allowance' not in flat
+    # k unknown: the money stands, the points are not made up.
+    text = _algo_window_text(page, {'spread_units': None}, '.aw-filters',
+                             ready='Round trip')
+    assert 'pts' not in text, text
+
+
+def test_last_signal_blocked_and_last_order_carry_the_spread(page):
+    block = _algo_block(
+        last_blocked={'side': 'BUY', 'z': -1.5, 'at': 1700000000,
+                      'spread': -12.07, 'reason': 'warming up'},
+        recent=[{'action': 'ENTER', 'side': 'SELL', 'z': 2.6,
+                 'spread': 59.12, 'at': 1700000000, 'mode': 'LIVE',
+                 'done': True}])
+    text = _algo_window_text(page, {}, '.aw-filters', block=block,
+                             ready='Last order')
+    assert 'L to H @ -12.0700 z' in text, text
+    assert 'ENTER H to L @ 59.1200 z' in text, text
+    assert 'LIVE — sent, done' in text, text
+    # CONTROL: no spread recorded (an older row) - no "@" at all.
+    block['last_blocked'].pop('spread')
+    block['recent'][0].pop('spread')
+    text = _algo_window_text(page, {}, '.aw-filters', block=block,
+                             ready='Last order')
+    assert '@' not in text, text
+
+
+# -- the Algo's ADD -------------------------------------------------------------------
+
+def test_the_algo_box_shows_an_add_and_where_the_next_would_go(page):
+    """Holding one short: the line says where an add would go on. With
+    the add on: both sizes in the tile, the average, and the add's fill
+    under the trade - its levels the shared ones."""
+    open_ladder(page)
+    publisher = page.paths['publisher']
+    publisher.algo = 'ALGO'
+
+    def pos(pid, entry, net, averaged=None):
+        row = {'position_id': pid, 'side': 'SELL', 'entry_spread': entry,
+               'closing_spread': 59.02, 'quantity': 1.0, 'tp': 58.95,
+               'sl': 59.30, 'break_even': 59.02, 'net_pnl': net,
+               'tp_money': 0.7, 'sl_money': -2.8, 'exit': None}
+        if averaged:
+            row['averaged'] = averaged
+        return row
+    publisher.algo_block = _algo_block(
+        mode='LIVE', state='IN_POSITION', signal=None,
+        positions=[pos('P1', 59.0, -1.0)],
+        add={'side': 'SELL', 'beyond': 59.08, 'count': 0,
+             'extreme': 59.05, 'reached': False})
+    try:
+        publisher.publish()
+        page.wait_for_function(
+            "() => (document.querySelector('.window.algowin .aw-signal')"
+            " || {textContent: ''}).textContent.includes('on re-entry')",
+            timeout=WAIT)
+        text = page.text_content('.window.algowin .aw-signal')
+        assert 'add once past ≥ 59.08 (furthest 59.05), then on ' \
+            're-entry' in text, text
+        whole = {'entry': 59.045, 'quantity': 2.0, 'fills': 2,
+                 'tp_money': 1.9, 'sl_money': -5.1, 'net_pnl': 1.5,
+                 'break_even': 59.02, 'position_ids': ['P1', 'P2']}
+        publisher.algo_block = _algo_block(
+            mode='LIVE', state='IN_POSITION', signal=None,
+            positions=[pos('P1', 59.0, -1.0, whole),
+                       pos('P2', 59.09, 2.5, whole)],
+            add={'why': '1 add(s) on - the most', 'count': 1})
+        publisher.publish()
+        page.wait_for_function(
+            "() => document.querySelector('.window.algowin .aw-signal')"
+            ".textContent.includes('Add 1')", timeout=WAIT)
+        text = page.text_content('.window.algowin .aw-signal')
+        assert 'SHORT 1.00 + 1.00' in text and '(+1 add)' in text, text
+        assert 'in @ 59.09' in text and 'shares the levels above' in text
+        assert '2.00 spread(s) in 2 fills' in text
+        # The target is worth what the WHOLE makes there.
+        assert '+$1.90' in text, text
+        if os.environ.get('ADD_SHOT'):
+            page.locator('.window.algowin').screenshot(
+                path=os.environ['ADD_SHOT'])
+        assert page.errors == []
+    finally:
+        publisher.algo = 'NONE'
+        publisher.algo_block = None
+        publisher.publish()
+
+
+def test_the_add_says_the_size_it_would_go_on_at(page):
+    words = page.evaluate("""() => { const f = window.MT5Trader.addSizeWords;
+        return [f({algo_qty: 17.25}), f({add_size_by: 'QTY', add_qty: 5}),
+                f({add_size_by: 'MARGIN', add_qty: 0, algo_qty: 3}), f({})];
+    }""")
+    assert words == ['17.25 ', '5.00 ', '(size not set) ', '']
+
+
+def test_the_algo_levels_say_where_the_mean_exit_is(page):
+    """Back to mean on: the mean is a fourth level beside BE / TP / SL,
+    and says which exit it is for this position. The control: off, and
+    nothing is said."""
+    words = page.evaluate("""() => {
+        const f = window.MT5Trader.meanExitWords, on = {reversion_on: true};
+        const long = {side: 'BUY', break_even: -21.3, tp: -17.7};
+        return [f(long, -18.1, on, 1), f(long, -22.0, on, 1),
+                f(long, -17.0, on, 1), f(long, -18.1, {}, 1),
+                f({side: 'SELL', break_even: -15.0, tp: -19.0}, -18.0, on, 1)];
+    }""")
+    assert 'Mean -18.1' in words[0] and 'exits here first' in words[0]
+    assert 'not past BE' in words[1]
+    assert 'past TP' in words[2]
+    assert words[3] == ''
+    assert 'exits here first' in words[4]
+
+
+def test_the_add_settings_are_on_the_ladder_and_are_saved(page):
+    """Add at sigma past, Most adds and the add's own size are on the
+    ladder's Algo settings, and a save sends them."""
+    open_ladder(page)
+    page.click('.ladder .ladder-cog')
+    page.wait_for_selector('.ladder .ladder-settings .ls-az-add-on',
+                           timeout=WAIT)
+    page.locator('.ladder .ladder-settings .ls-az-add-on') \
+        .scroll_into_view_if_needed()
+    if os.environ.get('ADD_FORM_SHOT'):
+        page.locator('.ladder .ladder-settings').screenshot(
+            path=os.environ['ADD_FORM_SHOT'])
+    page.evaluate(SPY_ON_PAIR_SAVE)
+    page.check('.ladder .ladder-settings .ls-az-add-on')
+    page.fill('.ladder .ladder-settings .ls-az-add-sigma', '1.5')
+    page.fill('.ladder .ladder-settings .ls-az-max-adds', '1')
+    page.select_option('.ladder .ladder-settings .ls-az-add-size-by', 'QTY')
+    page.fill('.ladder .ladder-settings .ls-az-add-qty', '0.5')
+    page.click('.ladder .ladder-settings .ls-save')
+    page.wait_for_function("() => window.__sent !== null", timeout=WAIT)
+    params = page.evaluate('() => window.__sent')['algo_params']
+    page.evaluate('() => { window.fetch = window.__realFetch; }')
+    assert params['add_on'] is True and params['add_sigma'] == 1.5
+    assert params['max_adds'] == 1 and params['add_size_by'] == 'QTY'
+    assert params['add_qty'] == 0.5
+    page.evaluate("() => document.getElementById('toasts').innerHTML = ''")
+    page.wait_for_selector('.ladder .grid tbody tr')
+
+
+# -- the chart, from Stat_Arb_W3: zoom, scale, a tag beside the newest
+# -- candle, an out-of-date history said, and the volume profile --------
+
+
+CHART_KEY = 'XAUUSD_|GC1226'
+
+
+def open_fresh_chart(page, key=CHART_KEY):
+    """The chart window, on 15m at the normal zoom, reading the history
+    file again - an earlier test's may still be held in memory."""
+    open_ladder(page)
+    page.evaluate("""(key) => { const t = window.MT5Trader;
+        if (document.activeElement) { document.activeElement.blur(); }
+        t.closePanel('chart:' + key);
+        t.state.chartHist = {}; t.state.chartHistFetch = {};
+        t.state.chartHistNote = {}; t.state.chartView = {};
+        t.state.chartTf[key] = 15;
+        t.openPanel('chart:' + key); }""", key)
+    page.wait_for_selector('.window.chartwin .cw-spread svg', timeout=WAIT)
+    return page.locator('.window.chartwin')
+
+
+def close_chart(page, key=CHART_KEY):
+    page.evaluate("""(key) => { const t = window.MT5Trader;
+        t.closePanel('chart:' + key); t.state.chartView = {};
+        t.state.chartVp = true; }""", key)
+
+
+def chart_size_text(page):
+    return page.locator('.window.chartwin .cw-size').text_content()
+
+
+def test_the_chart_zooms_scrolls_back_and_comes_back_to_now(page):
+    """The wheel and +/- zoom (10 candles to all of them), a drag
+    scrolls back in time, a double-click or the round arrow comes back
+    to now. Both charts always show the same candles. Display only."""
+    write_chart_history(page, CHART_KEY, 15)
+    page.errors.clear()
+    try:
+        win = open_fresh_chart(page)
+        spread = win.locator('.cw-spread .cw-candle')
+        zs = win.locator('.cw-z .cw-candle')
+        assert spread.count() == 60 and '60 shown' in chart_size_text(page)
+        win.locator('.cw-zoom-in').click()
+        page.wait_for_function(
+            "() => document.querySelectorAll("
+            "'.window.chartwin .cw-spread .cw-candle').length === 48",
+            timeout=WAIT)
+        assert zs.count() == 48                    # the same candles
+        # The wheel zooms out.
+        box = win.locator('.cw-spread').bounding_box()
+        page.mouse.move(box['x'] + box['width'] / 2,
+                        box['y'] + box['height'] / 2)
+        page.mouse.wheel(0, 120)
+        page.wait_for_function(
+            "() => document.querySelectorAll("
+            "'.window.chartwin .cw-spread .cw-candle').length === 60",
+            timeout=WAIT)
+        newest = page.evaluate(
+            "() => document.querySelector('.chartwin')._drawn.shown"
+            ".slice(-1)[0].t")
+        # A drag to the right scrolls back in time.
+        page.mouse.down()
+        page.mouse.move(box['x'] + box['width'] * 0.9,
+                        box['y'] + box['height'] / 2, steps=5)
+        page.mouse.up()
+        page.wait_for_function(
+            "() => /back from now/.test(document.querySelector("
+            "'.window.chartwin .cw-size').textContent)", timeout=WAIT)
+        back = page.evaluate(
+            "() => document.querySelector('.chartwin')._drawn.shown"
+            ".slice(-1)[0].t")
+        assert back < newest
+        # Control: a double-click comes back to now.
+        win.locator('.cw-spread').dblclick()
+        page.wait_for_function(
+            "() => !/back from now/.test(document.querySelector("
+            "'.window.chartwin .cw-size').textContent)", timeout=WAIT)
+        assert page.evaluate(
+            "() => document.querySelector('.chartwin')._drawn.shown"
+            ".slice(-1)[0].t") == newest
+        # Never in past 10 candles.
+        for _ in range(12):
+            win.locator('.cw-zoom-in').click()
+        page.wait_for_function(
+            "() => document.querySelectorAll("
+            "'.window.chartwin .cw-spread .cw-candle').length === 10",
+            timeout=WAIT)
+        win.locator('.cw-zoom-reset').click()
+        page.wait_for_function(
+            "() => document.querySelectorAll("
+            "'.window.chartwin .cw-spread .cw-candle').length === 60",
+            timeout=WAIT)
+        assert page.errors == []
+    finally:
+        page.mouse.up()
+        close_chart(page)
+
+
+def test_the_spread_axis_reads_round_numbers(page):
+    """1, 2, 2.5 or 5 times a power of ten on the spread's axis - not
+    even slices of the range (146.1903, 67.4153...)."""
+    write_chart_history(page, CHART_KEY, 15)
+    page.errors.clear()
+    try:
+        open_fresh_chart(page)
+        labels = page.evaluate("""() => Array.from(document.querySelectorAll(
+            '.window.chartwin .cw-spread svg text[text-anchor="end"]'))
+            .filter(t => t.getAttribute('x') === '48')
+            .map(t => t.textContent)""")
+        assert len(labels) >= 2, labels
+        values = [float(v) for v in labels]
+        steps = {round(b - a, 6) for a, b in zip(values, values[1:])}
+        assert len(steps) == 1, labels                 # evenly spaced
+        step = abs(steps.pop())
+        mag = 10 ** math.floor(math.log10(step))
+        assert round(step / mag, 6) in (1, 2, 2.5, 5, 10), labels
+        assert all(abs(v / step - round(v / step)) < 1e-6 for v in values)
+        assert page.errors == []
+    finally:
+        close_chart(page)
+
+
+def test_the_price_tag_sits_beside_the_newest_candle_not_on_it(page):
+    """The 'now' tag at the right-hand end covered the newest candle and
+    its wick. It sits in a margin of its own, on both charts, past the
+    last candle."""
+    write_chart_history(page, CHART_KEY, 15)
+    page.errors.clear()
+    try:
+        open_fresh_chart(page)
+        page.wait_for_selector('.window.chartwin .cw-spread .cw-now-tag',
+                               timeout=WAIT)
+        for plot in ('.cw-z', '.cw-spread'):
+            edges = page.evaluate("""(sel) => {
+                const box = document.querySelector('.window.chartwin ' + sel);
+                const candles = box.querySelectorAll('.cw-candle rect');
+                const last = candles[candles.length - 1]
+                    .getBoundingClientRect();
+                const tag = box.querySelector('.cw-now-tag')
+                    .getBoundingClientRect();
+                return [last.right, tag.left];
+            }""", plot)
+            assert edges[1] >= edges[0], (plot, edges)
+        assert page.errors == []
+    finally:
+        close_chart(page)
+
+
+def test_a_chart_on_an_out_of_date_history_says_so_and_why(page):
+    """A history fifteen hours old, its candles stopping mid-afternoon
+    and the live ones alone at the right: the window says how far MT5's
+    candles go, in red, and why the refresh has not come."""
+    write_chart_history(page, CHART_KEY, 15, age_sec=15 * 3600)
+    page.errors.clear()
+    try:
+        open_fresh_chart(page)
+        size = page.locator('.window.chartwin .cw-size')
+        try:
+            page.wait_for_function(
+                "() => /MT5 history only to .+ - /.test(document"
+                ".querySelector('.window.chartwin .cw-size').textContent)",
+                timeout=WAIT)
+        except Exception:
+            raise AssertionError(size.text_content())
+        assert 'cw-stale' in size.get_attribute('class')
+        # Control: a fresh one clears it.
+        write_chart_history(page, CHART_KEY, 15)
+        page.locator('.window.chartwin .cw-tfs button[data-tf="15"]').click()
+        try:
+            page.wait_for_function(
+                "() => !document.querySelector('.window.chartwin .cw-size')"
+                ".classList.contains('cw-stale')", timeout=WAIT)
+        except Exception:
+            raise AssertionError('still: ' + size.text_content())
+        assert page.errors == []
+    finally:
+        write_chart_history(page, CHART_KEY, 15)
+        close_chart(page)
+
+
+def test_the_volume_profile_puts_volume_in_its_price_band(page):
+    """[price, volume] of each finer bar, binned into even price bands
+    over the candles shown; nothing at all when no candle has volume."""
+    vp = page.evaluate("""() => window.MT5Trader.volumeProfile(
+        [{f: [[-20.1, 100], [-19.6, 50]]}, {f: [[-20.05, 300]]}, null],
+        -21, -19, 4)""")
+    assert [round(r['v']) for r in vp] == [0, 400, 50, 0]
+    assert page.evaluate(
+        "() => window.MT5Trader.volumeProfile([{c: 1}], 0, 1, 4)") == []
+
+
+def test_the_spread_chart_draws_a_tick_volume_profile_and_turns_it_off(
+        page):
+    """Both legs' MT5 tick volume at each spread price, over the candles
+    shown: bars from the right edge, the fullest (POC) marked, its price a
+    solid tag on the price axis, and what it measures said on the chart -
+    and a VP button that takes it away."""
+    write_chart_history(page, CHART_KEY, 15, volume=True)
+    page.errors.clear()
+    try:
+        page.evaluate("() => { window.MT5Trader.state.chartVp = true; }")
+        win = open_fresh_chart(page)
+        page.wait_for_selector('.window.chartwin .cw-spread .cw-vp',
+                               timeout=WAIT)
+        assert win.locator('.cw-spread .cw-vp-bar').count() >= 3
+        assert win.locator('.cw-spread .cw-vp-bar.poc').count() == 1
+        profile = win.locator('.cw-spread .cw-vp').text_content()
+        assert 'POC 59.1' in profile
+        assert 'tick volume' in profile                 # labelled for what it is
+        assert win.locator('.cw-z .cw-vp').count() == 0  # spread chart only
+        assert win.locator('.cw-spread .cw-vp-none').count() == 0
+        # The POC's tag sits on the price axis, left of the plot.
+        tag = win.locator('.cw-spread .cw-vp-tag').bounding_box()
+        plot = win.locator('.cw-spread').bounding_box()
+        assert tag['x'] < plot['x'] + 52
+        assert 'tick volume' in win.locator('.cw-note').text_content().lower()
+        assert 'on' in win.locator('.cw-vp-toggle').get_attribute('class')
+        win.locator('.cw-vp-toggle').click()
+        page.wait_for_function(
+            "() => !document.querySelector("
+            "'.window.chartwin .cw-spread .cw-vp')", timeout=WAIT)
+        assert 'on' not in win.locator('.cw-vp-toggle') \
+            .get_attribute('class').split()
+        # Control: on again, it is back.
+        win.locator('.cw-vp-toggle').click()
+        page.wait_for_selector('.window.chartwin .cw-spread .cw-vp',
+                               timeout=WAIT)
+        assert page.errors == []
+    finally:
+        write_chart_history(page, CHART_KEY, 15)
+        close_chart(page)
+        page.evaluate(
+            "() => { try { localStorage.removeItem('mt5trader.chartVp'); }"
+            " catch (e) {} }")
+
+
+def test_no_volume_is_no_profile_and_the_chart_says_why(page):
+    """Unmeasured is not zero: bars without tick volume draw NO profile -
+    never one made up from something else - and the chart says why, in
+    the engine's words."""
+    write_chart_history(page, CHART_KEY, 15, volume_note=(
+        "leg A (XAUUSD_)'s MT5 bars carry no tick volume"))
+    page.errors.clear()
+    try:
+        page.evaluate("() => { window.MT5Trader.state.chartVp = true; }")
+        win = open_fresh_chart(page)
+        page.wait_for_selector('.window.chartwin .cw-spread .cw-vp-none',
+                               timeout=WAIT)
+        assert win.locator('.cw-spread .cw-vp').count() == 0
+        why = win.locator('.cw-spread .cw-vp-none').text_content()
+        assert 'No volume profile' in why and 'XAUUSD_' in why
+        assert page.errors == []
+    finally:
+        write_chart_history(page, CHART_KEY, 15)
+        close_chart(page)
+
+
+def test_a_small_chart_window_draws_small_charts(page):
+    """A chart window dragged small draws small charts, rather than
+    full-size ones cropped by its frame, and the axes show fewer labels."""
+    write_chart_history(page, CHART_KEY, 15)
+    page.errors.clear()
+    try:
+        win = open_fresh_chart(page)
+        page.evaluate("""() => { const w = document.querySelector(
+            '.window.chartwin');
+            w.style.width = '300px'; w.style.height = '330px';
+            w.dataset.drawn = '';
+            window.MT5Trader.render(); }""")
+        page.wait_for_timeout(300)
+        page.evaluate("() => { const w = document.querySelector("
+                      "'.window.chartwin'); w.dataset.drawn = '';"
+                      " window.MT5Trader.render(); }")
+        page.wait_for_timeout(200)
+        for plot in ('.cw-z', '.cw-spread'):
+            sizes = page.evaluate("""(sel) => {
+                const box = document.querySelector('.window.chartwin ' + sel);
+                const svg = box.querySelector('svg');
+                return [box.clientWidth, box.clientHeight,
+                        +svg.getAttribute('width'),
+                        +svg.getAttribute('height')];
+            }""", plot)
+            assert sizes[2] <= max(sizes[0], 120), (plot, sizes)
+            assert sizes[3] <= max(sizes[1], 50), (plot, sizes)
+        # The note is one line, all of it on hover.
+        note = win.locator('.cw-note')
+        assert note.get_attribute('title') == note.text_content()
+        assert page.errors == []
+    finally:
+        page.evaluate("""() => { const w = document.querySelector(
+            '.window.chartwin');
+            if (w) { w.style.width = ''; w.style.height = ''; } }""")
+        close_chart(page)
+
+
+def test_a_taskbar_tab_cuts_a_long_name_and_keeps_all_of_it_on_hover(page):
+    open_ladder(page)
+    tab = page.locator('#tabs .tab').first
+    label = tab.locator('.tab-label')
+    assert label.count() == 1
+    assert tab.get_attribute('title') == label.text_content()
+    assert page.evaluate(
+        "() => getComputedStyle(document.querySelector("
+        "'#tabs .tab .tab-label')).textOverflow") == 'ellipsis'
+
+
+def test_scrolled_back_the_now_readout_is_still_now(page):
+    """Scrolled back in time, the bar's 'now' is still the latest candle,
+    not the last one on the screen."""
+    write_chart_history(page, CHART_KEY, 15)
+    page.errors.clear()
+    try:
+        win = open_fresh_chart(page)
+        before = win.locator('.cw-now').text_content()
+        page.evaluate("""(key) => { const t = window.MT5Trader;
+            t.state.chartView[key].back = 30;
+            document.querySelector('.window.chartwin').dataset.drawn = '';
+            t.render(); }""", CHART_KEY)
+        page.wait_for_function(
+            "() => /30 back from now/.test(document.querySelector("
+            "'.window.chartwin .cw-size').textContent)", timeout=WAIT)
+        assert win.locator('.cw-now').text_content() == before
+        assert page.errors == []
+    finally:
+        close_chart(page)
+
+
+# --- Ported from Stat_Arb_W3 / IBKR_StatArb: the Analysis additions ------
+
+PORT_JOURNAL = """
+        const trip = (pid, no, source, pnl, note) => ({position_id: pid,
+          trade_no: no, pair_key: 'A|B', side: 'SELL', source: source,
+          closed_at: 1762600000 + no, quantity: 1.0, exit_reason: 'target',
+          exit: {}, entry_spread: 71.0, exit_spread: 70.5, held_sec: 900,
+          entry_z: 2.6, exit_z: 0.4, leg_a: {side: 'BUY', entry: 101.1},
+          leg_b: {side: 'SELL', entry: 115.5}, pnl: pnl, cum_pnl: pnl,
+          gross_pnl: pnl + 10, costs_pct_gross: pnl > 0 ? 12.5 : null,
+          note: note || '', note_at: note ? 1762700000 : null});
+"""
+
+
+def show_port_analysis(page, who=''):
+    page.evaluate("""(who) => {
+        const s = window.MT5Trader.state;
+        s.open = ['monitor:'];
+        s.monitorTab = 'analysis';
+        s.analysisWho = who;
+        s.analysisPnl = 'show';
+        s.notes = {};
+        """ + PORT_JOURNAL + """
+        s.analysis = {ok: true, names: {'A|B': 'Oil basis'},
+          summary: {count: 2, closed: 2, net_pnl: 60.0},
+          drawdown: {}, calibration: {}, shadow: {}, excursion: [],
+          signals: [], signal_tally: {},
+          who: {ALGO: {count: 1, closed: 1, won: 1, win_rate: 100.0,
+                       net: 70.0, on_margin: 1.75},
+                MANUAL: {count: 1, closed: 1, won: 0, win_rate: 0.0,
+                         net: -10.0, on_margin: -0.25}},
+          performance: {days: 30, twr: 1.25, monthly: 1.27,
+                        annual_pace: 16.3, annualised: null, sharpe: 2.41,
+                        sharpe_se: 1.1, sortino: 3.9, volatility: 6.2,
+                        max_dd_pct: 0.8, profit_factor: 8.0, payoff: 7.0,
+                        median_trade: 30.0, start_equity: 10000},
+          journal: [trip('P2', 2, 'ALGO', 70.0, 'Clean reversion.'),
+                    trip('P1', 1, 'MANUAL', -10.0)]};
+        s.analysisAt = Date.now();
+        window.MT5Trader.render();
+    }""", who)
+    page.wait_for_selector('.monitor .an-journal', timeout=WAIT)
+
+
+def test_the_journal_tags_who_traded_and_filters_by_it(page):
+    """W3 a8fc92e: the Algo's book and the trader's side by side, and the
+    journal narrowed to one of them on request."""
+    page.errors.clear()
+    show_port_analysis(page)
+    assert page.locator('.monitor .an-journal .who-tag.who-algo').count() == 1
+    assert page.locator(
+        '.monitor .an-journal .who-tag.who-manual').count() == 1
+    bar = page.text_content('.monitor .an-who-bar')
+    assert 'ALGO 1 trade, 1 won (100.0%)' in bar
+    assert '+1.75% on margin' in bar
+    # Algo only: the manual trade is not listed.
+    page.select_option('.monitor .an-who', 'ALGO')
+    page.wait_for_function(
+        "() => document.querySelectorAll('.monitor .an-journal tbody tr')"
+        ".length === 1", timeout=WAIT)
+    assert page.locator(
+        '.monitor .an-journal .who-tag.who-manual').count() == 0
+    # CONTROL: every trade again lists both.
+    page.select_option('.monitor .an-who', '')
+    page.wait_for_function(
+        "() => document.querySelectorAll('.monitor .an-journal tbody tr')"
+        ".length === 2", timeout=WAIT)
+    assert page.errors == []
+
+
+def test_the_journal_says_what_costs_took_out_of_the_gross(page):
+    """W3 5e2e988: commission and swap as a share of the gross - and a
+    trade whose move lost has no share to show: a dash, not 0."""
+    page.errors.clear()
+    show_port_analysis(page)
+    text = page.text_content('.monitor .an-journal')
+    assert 'Costs % of gross' in text and '12.5%' in text
+    manual = page.locator('.monitor .an-journal tbody tr', has_text='#1')
+    assert '—' in manual.text_content()
+    assert page.errors == []
+
+
+def test_the_analysis_page_shows_the_return_its_pace_and_sharpe(page):
+    """W3 1d0cbb3: time-weighted return, its monthly and annual pace,
+    Sharpe with its standard error, and Sortino."""
+    page.errors.clear()
+    show_port_analysis(page)
+    text = page.text_content('.monitor .an-perf')
+    for word in ('Return (30 days)', '+1.25%', 'Monthly, compounded',
+                 '+1.27%', 'Annualised', '+16.3%', 'Sharpe', '2.41',
+                 '±1.10', 'Sortino', '3.90', '6.2%', '8.00'):
+        assert word in text, word
+    # Unmeasured is a dash, never a 0.
+    page.evaluate("""() => {
+        const s = window.MT5Trader.state;
+        s.analysis.performance = {};
+        s.analysisAt = Date.now();
+        window.MT5Trader.render();
+    }""")
+    page.wait_for_function(
+        "() => document.querySelector('.monitor .an-perf')"
+        ".textContent.indexOf('2.41') < 0", timeout=WAIT)
+    assert '0.00' not in page.text_content('.monitor .an-perf')
+    assert page.errors == []
+
+
+def test_a_note_is_written_kept_and_shown_on_the_trade(page):
+    """W3 eaa443c/5cf96f4: the trader's own note on a trade, in a box of
+    its own, saved with the desk's record."""
+    page.errors.clear()
+    show_port_analysis(page)
+    page.evaluate("""() => {
+        window.__noteSent = null;
+        window.__realFetchNote = window.fetch;
+        window.fetch = (url, opts) => {
+            if (String(url).indexOf('/api/trade-note') >= 0) {
+                window.__noteSent = JSON.parse(opts.body);
+                return Promise.resolve(new Response(JSON.stringify({ok: true,
+                    position_id: 'P1', note: window.__noteSent.note,
+                    note_at: 1762800000}),
+                    {headers: {'Content-Type': 'application/json'}}));
+            }
+            return window.__realFetchNote(url, opts);
+        };
+    }""")
+    try:
+        # The trade with a note shows it; the one without offers to add.
+        assert 'Clean reversion.' in page.text_content(
+            '.monitor .an-journal .an-note-btn.has')
+        page.click('.monitor .an-journal .an-note-btn:not(.has)')
+        page.wait_for_selector('#note-box .nb-text', timeout=WAIT)
+        page.fill('#note-box .nb-text', 'Chased the entry.')
+        page.click('#note-box .nb-save')
+        page.wait_for_selector('#note-box', state='detached', timeout=WAIT)
+        assert page.evaluate('() => window.__noteSent') == {
+            'position_id': 'P1', 'note': 'Chased the entry.'}
+        page.wait_for_function(
+            "() => document.querySelectorAll("
+            "'.monitor .an-journal .an-note-btn.has').length === 2",
+            timeout=WAIT)
+        # CONTROL: closing the box unsaved sends nothing.
+        page.evaluate('() => { window.__noteSent = null; }')
+        page.click('.monitor .an-journal .an-note-btn.has >> nth=0')
+        page.wait_for_selector('#note-box .nb-view', timeout=WAIT)
+        page.click('#note-box .nb-cancel')
+        page.wait_for_selector('#note-box', state='detached', timeout=WAIT)
+        assert page.evaluate('() => window.__noteSent') is None
+    finally:
+        page.evaluate('() => { window.fetch = window.__realFetchNote; }')
+    assert page.errors == []
+
+
+def test_the_analysis_backtest_takes_a_window(page):
+    """IBKR 0a19e4e: the backtest over a From/To window of the trader's
+    choosing, on the broker's clock."""
+    page.errors.clear()
+    show_port_analysis(page)
+    assert page.locator('.monitor .an-bt-from').count() == 1
+    assert page.locator('.monitor .an-bt-to').count() == 1
+    assert page.errors == []
+
+
+def test_a_position_says_how_long_it_has_been_on(page):
+    """IBKR f4b04fd: 'In position' - how long since it was entered."""
+    publisher = page.paths['publisher']
+    publisher.positions = [{
+        'position_id': 'P1', 'side': 'BUY', 'quantity': 1,
+        'entry_spread': 59.11, 'spread_units': 10, 'order_type': 'MARKET',
+        'opened_at': time.time() - (3 * 3600 + 14 * 60 + 5),
+        'leg_a': None, 'leg_b': None, 'net_pnl': None, 'gross_pnl': None,
+        'closing_spread': None}]
+    try:
+        publisher.publish()
+        page.evaluate("""() => {
+            const s = window.MT5Trader.state;
+            s.open = ['monitor:']; s.monitorTab = 'positions';
+            window.MT5Trader.render();
+        }""")
+        page.wait_for_selector('.monitor td.in-position', timeout=WAIT)
+        assert 'In position' in page.text_content('.monitor thead')
+        assert page.text_content(
+            '.monitor td.in-position').strip() == '3h 14m'
+    finally:
+        publisher.positions = None
         publisher.publish()
