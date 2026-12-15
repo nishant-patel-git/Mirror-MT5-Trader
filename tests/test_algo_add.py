@@ -606,3 +606,107 @@ def test_the_furthest_point_is_carried_with_the_arming(tmp_path):
     state = store.warmup_state('K')
     assert state['extreme'] == {'SELL': 60.1, 'BUY': None}
     assert state['armed'] == {'SELL': True, 'BUY': False}
+
+
+# -- a manual trade beside a LIVE Algo: the add counts the Algo's own ---------
+
+
+def test_a_manual_position_beside_LIVE_does_not_use_up_the_Algos_add(
+        config, pair, legs):
+    """A manual SELL beside the Algo's SELL: the Algo's add room
+    (`_add_room`, max_adds 1) and its Max positions (2) count ITS
+    fills only, so the add still goes on - and the manual one is not in
+    the average."""
+    from test_algo_desk import give_history
+    give_history(legs)
+    pair.algo_params = dict(ADDING)
+    pair.tp_target_pct_of_margin = 0.0
+    pair.max_positions = 2
+    pair.order_type = OrderType.MARKET
+    coordinator = engine(config, legs)
+    live(coordinator, pair)
+    quote_b(legs, STRETCH)
+    coordinator.poll_once()
+    [first] = coordinator.book.positions(pair.key)
+    md = coordinator.market[pair.key]
+    assert coordinator.click(pair.key, SpreadSide.SELL,
+                             md['short_spread']).get('ok')
+    [manual] = [p for p in coordinator.book.positions(pair.key)
+                if p is not first]
+    assert manual.source == MANUAL
+    # Its own count: no add on yet, room under Max positions.
+    coordinator.poll_once()
+    room = block(coordinator, pair)['add']
+    assert room.get('count') == 0 and room.get('side') == 'SELL', room
+    assert coordinator._add_gates(pair, md)[1] is None
+
+    quote_b(legs, PAST_THE_LINE)
+    coordinator.poll_once()
+    held = coordinator.book.positions(pair.key)
+    assert len(held) == 3
+    [add] = [p for p in held if p not in (first, manual)]
+    assert add.source == ALGO_SOURCE
+    md = coordinator.market[pair.key]
+    rows = {r['position_id']: r
+            for r in coordinator._algo_positions(pair, md)}
+    assert rows[first.position_id]['averaged']['fills'] == 2
+    assert 'averaged' not in rows[manual.position_id]
+
+
+def test_CONTROL_counted_as_the_Algos_the_same_position_fills_its_room(
+        config, pair, legs):
+    """The same two positions, both the Algo's: its one add is used up
+    and Max positions (2) is reached - so it is the OWNER that decided
+    the test above, not the market."""
+    from test_algo_desk import give_history
+    give_history(legs)
+    pair.algo_params = dict(ADDING)
+    pair.tp_target_pct_of_margin = 0.0
+    pair.max_positions = 2
+    pair.order_type = OrderType.MARKET
+    coordinator = engine(config, legs)
+    live(coordinator, pair)
+    quote_b(legs, STRETCH)
+    coordinator.poll_once()
+    [first] = coordinator.book.positions(pair.key)
+    md = coordinator.market[pair.key]
+    assert coordinator.click(pair.key, SpreadSide.SELL,
+                             md['short_spread']).get('ok')
+    [other] = [p for p in coordinator.book.positions(pair.key)
+               if p is not first]
+    other.source = ALGO_SOURCE
+    coordinator.algos._runs[pair.key].mine.add(other.position_id)
+    assert 'Max positions' in coordinator._add_gates(pair, md)[1]
+    quote_b(legs, PAST_THE_LINE)
+    coordinator.poll_once()
+    assert len(coordinator.book.positions(pair.key)) == 2
+    assert block(coordinator, pair)['add'].get('count') == 1
+
+
+def test_a_manual_click_counts_the_Algos_positions_toward_Max_positions(
+        config, pair, legs):
+    """The total cap stays on the CLICK (as Stat_Arb_W3): the Algo's
+    position counts as held, and an opposite click - which never closes
+    it - opens beside it, so it is judged as an opening."""
+    from test_algo_desk import QUIET, give_history
+    give_history(legs)
+    pair.algo_params = dict(QUIET)
+    pair.tp_target_pct_of_margin = 0.0
+    pair.max_positions = 1
+    pair.order_type = OrderType.MARKET
+    coordinator = engine(config, legs)
+    live(coordinator, pair)
+    quote_b(legs, STRETCH)
+    coordinator.poll_once()
+    [algo_trade] = coordinator.book.positions(pair.key)
+    md = coordinator.market[pair.key]
+    answer = coordinator.click(pair.key, SpreadSide.BUY, md['long_spread'])
+    assert answer['ok'] is False and 'most this ladder may hold' in \
+        answer['reason']
+    assert coordinator.book.positions(pair.key) == [algo_trade]
+    # The CONTROL: room for two, and the same click opens beside it.
+    pair.max_positions = 2
+    answer = coordinator.click(pair.key, SpreadSide.BUY, md['long_spread'])
+    assert answer.get('ok') and not answer.get('closed'), answer
+    assert len(coordinator.book.positions(pair.key)) == 2
+    assert algo_trade.is_open

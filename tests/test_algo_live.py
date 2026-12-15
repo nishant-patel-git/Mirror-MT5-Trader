@@ -1,13 +1,17 @@
-"""The Algo, LIVE: it trades — and the ladder is then the Algo's alone.
+"""The Algo, LIVE: it trades its own trades, beside the trader's.
 
 What these hold the engine to, each beside a CONTROL:
 
 - LIVE enters with MARKET on both legs and exits by TICKET; DRY_RUN, on
   the same market, sends nothing;
-- while LIVE, a NEW manual order on that ladder is refused in words, and
-  a close is not;
-- LIVE is refused on a ladder holding a manual position or a working
-  order;
+- while LIVE, a manual trade can sit beside the Algo's: the click is
+  taken (and sends exactly what it sends with the Algo off), the Algo
+  never exits, adds to or counts it, and a manual opposite click never
+  closes the Algo's trade - CLOSE ALL closes both;
+- LIVE is allowed on a ladder holding a manual position or a working
+  order, and does not adopt them;
+- who owns each position (ALGO or MANUAL) survives a restart, and an
+  owner that is not known is never the Algo's;
 - leaving LIVE with a position asks: close it, or hand it to manual;
 - a restart comes back OFF, shows the Algo's position as unmanaged, and
   LIVE again adopts it;
@@ -117,68 +121,215 @@ def test_LIVE_exits_by_TICKET_when_the_target_is_reached(ready):
     assert {str(e['ticket']) for e in closes} == held
 
 
-def test_while_LIVE_a_manual_order_is_refused_and_a_close_is_not(ready,
-                                                                tmp_path):
+def test_while_LIVE_a_manual_trade_goes_on_beside_the_Algos(ready):
+    """Was: while LIVE a manual order was refused. Now it is taken, it
+    is the trader's, and the Algo manages only its own."""
     config, pair, legs = ready
     pair.order_type = OrderType.MARKET
     coordinator = engine(config, legs)
     live(coordinator, pair)
-    md = coordinator.market[pair.key]
-    answer = coordinator.click(pair.key, SpreadSide.BUY, md['long_spread'])
-    assert answer['ok'] is False and 'LIVE' in answer['reason']
-    assert sent(legs) == []
-
-    # A close still works: the Algo's own position, flattened by hand.
     quote_b(legs, STRETCH)
     coordinator.poll_once()
-    [position] = coordinator.book.positions(pair.key)
+    [algo_trade] = coordinator.book.positions(pair.key)
+    assert algo_trade.source == ALGO_SOURCE
+
+    # A manual SELL beside it: taken, its own position, the trader's.
+    md = coordinator.market[pair.key]
+    answer = coordinator.click(pair.key, SpreadSide.SELL, md['short_spread'])
+    assert answer.get('ok'), answer
+    [manual] = [p for p in coordinator.book.positions(pair.key)
+                if p is not algo_trade]
+    assert manual.source == MANUAL and manual.side is SpreadSide.SELL
+    assert coordinator.algos.owned(pair.key) == {algo_trade.position_id}
+    # The Algo's panel reads its own trade only.
+    coordinator.poll_once()
+    assert manual.is_open and algo_trade.is_open
+    block = coordinator.snapshot()['pairs'][pair.key]['algo_block']
+    assert [r['position_id'] for r in block['positions']] == \
+        [algo_trade.position_id]
+
+    # The Algo's target is reached: it closes ITS trade, not the manual,
+    # though the manual one (sold at the same price) is past the same
+    # level.
+    quote_b(legs, BACK)
+    coordinator.poll_once()
+    assert not algo_trade.is_open
+    assert manual.is_open
+    assert coordinator.book.positions(pair.key) == [manual]
+    coordinator.poll_once()
+    assert manual.is_open                       # still not the Algo's
+
+    # The CONTROL: handed the same position, the Algo does close it.
+    manual.source = ALGO_SOURCE
+    coordinator.algos._runs[pair.key].mine.add(manual.position_id)
+    coordinator.poll_once()
+    assert not manual.is_open
+
+
+def test_a_click_under_LIVE_sends_what_it_sends_with_the_Algo_off(ready):
+    """The click path does not change under LIVE: the same click, with
+    the Algo off and then LIVE (holding nothing, on a quiet market), is
+    indistinguishable at the broker."""
+    config, pair, legs = ready
+    pair.order_type = OrderType.MARKET
+
+    def click_once(algo_live):
+        coordinator = engine(config, legs)
+        if algo_live:
+            live(coordinator, pair)
+            coordinator.poll_once()
+            assert coordinator.algos.mode(pair.key) == 'LIVE'
+            assert coordinator.book.positions(pair.key) == []
+        legs['acct_a'].broker.sent.clear()
+        legs['acct_b'].broker.sent.clear()
+        answer = coordinator.click(pair.key, SpreadSide.BUY,
+                                   coordinator.market[pair.key]['long_spread'])
+        orders = [dict(e) for e in sent(legs)]
+        for entry in orders:
+            entry.pop('comment', None)          # carries a unique id
+        return answer.get('ok'), orders
+
+    off = click_once(False)
+    assert off[0] is True and off[1]
+    assert click_once(True) == off
+
+
+def test_a_manual_opposite_click_never_closes_the_Algos_trade(ready):
+    config, pair, legs = ready
+    pair.order_type = OrderType.MARKET
+    coordinator = engine(config, legs)
+    live(coordinator, pair)
+    quote_b(legs, STRETCH)
+    coordinator.poll_once()
+    [algo_trade] = coordinator.book.positions(pair.key)
+    quantity = algo_trade.quantity
+
+    md = coordinator.market[pair.key]
+    answer = coordinator.click(pair.key, SpreadSide.BUY, md['long_spread'])
+    assert answer.get('ok') and not answer.get('closed'), answer
+    assert algo_trade.is_open and algo_trade.quantity == quantity
+    [manual] = [p for p in coordinator.book.positions(pair.key)
+                if p is not algo_trade]
+    assert manual.side is SpreadSide.BUY and manual.source == MANUAL
+
+    # The CONTROL: a second opposite click covers the MANUAL one.
+    md = coordinator.market[pair.key]
+    answer = coordinator.click(pair.key, SpreadSide.SELL, md['short_spread'])
+    assert answer.get('ok') and answer.get('closed') == [manual.position_id]
+    assert not manual.is_open and algo_trade.is_open
+
+
+def test_CLOSE_ALL_closes_the_Algos_trade_and_the_manual_one(ready,
+                                                             tmp_path):
+    config, pair, legs = ready
+    pair.order_type = OrderType.MARKET
+    coordinator = engine(config, legs)
+    live(coordinator, pair)
+    quote_b(legs, STRETCH)
+    coordinator.poll_once()
+    md = coordinator.market[pair.key]
+    assert coordinator.click(pair.key, SpreadSide.SELL,
+                             md['short_spread']).get('ok')
+    held = coordinator.book.positions(pair.key)
+    assert len(held) == 2
+    tickets = {(leg, str(p['ticket'])) for leg in ('acct_a', 'acct_b')
+               for p in legs[leg].broker.open_positions()}
+    assert len(tickets) == 4
     runner = CommandRunner(coordinator, str(tmp_path / 'c.jsonl'),
                            str(tmp_path / 'r.json'))
     result = runner._do_flatten_pair({'pair': pair.key})
-    assert result['closed'] == 1 and result['failed'] == []
-    assert not position.is_open
-
-    # The control: in a dry run the same click goes through.
-    coordinator.set_algo(pair.key, 'ALGO', mode='DRY_RUN')
-    md = coordinator.market[pair.key]
-    assert coordinator.click(pair.key, SpreadSide.BUY,
-                             md['long_spread']).get('ok')
+    assert result['closed'] == 2 and result['failed'] == []
+    assert coordinator.book.positions(pair.key) == []
+    # By TICKET, every one of them.
+    closes = {(leg, str(e['ticket'])) for leg in ('acct_a', 'acct_b')
+              for e in legs[leg].broker.sent if e.get('action') == 'close'}
+    assert closes == tickets
 
 
-def test_LIVE_is_refused_on_a_ladder_holding_a_manual_position(ready):
+def test_LIVE_goes_on_beside_a_manual_position_and_leaves_it_alone(ready):
+    """Was: LIVE refused on a ladder holding a manual position."""
     config, pair, legs = ready
     pair.order_type = OrderType.MARKET
     coordinator = engine(config, legs)
     md = coordinator.market[pair.key]
-    assert coordinator.click(pair.key, SpreadSide.BUY,
-                             md['long_spread']).get('ok')
-    answer = coordinator.set_algo(pair.key, 'ALGO', mode='LIVE',
-                                  confirmed=True)
-    assert answer['ok'] is False and 'manual position' in answer['reason']
-    assert coordinator.algos.is_on(pair.key) is False
+    assert coordinator.click(pair.key, SpreadSide.SELL,
+                             md['short_spread']).get('ok')
+    [manual] = coordinator.book.positions(pair.key)
+    live(coordinator, pair)
+    assert coordinator.algos.owned(pair.key) == set()      # not adopted
+    # The spread stretches: the Algo, flat of its own, enters BESIDE it.
+    quote_b(legs, STRETCH)
+    coordinator.poll_once()
+    held = coordinator.book.positions(pair.key)
+    assert len(held) == 2 and manual in held
+    [algo_trade] = [p for p in held if p is not manual]
+    assert algo_trade.source == ALGO_SOURCE
+    # ...and back: the Algo closes its own; the manual stays.
+    quote_b(legs, BACK)
+    coordinator.poll_once()
+    coordinator.poll_once()
+    assert manual.is_open and manual.source == MANUAL
+    assert not algo_trade.is_open
 
-    # The control: flat again, and LIVE is allowed.
-    [position] = coordinator.book.positions(pair.key)
-    coordinator.executor.close_position(pair, position,
-                                        coordinator.market[pair.key])
-    assert coordinator.set_algo(pair.key, 'ALGO', mode='LIVE',
-                                confirmed=True)['ok']
 
-
-def test_LIVE_is_refused_while_a_working_order_rests(ready):
+def test_LIVE_goes_on_while_a_working_order_rests(ready):
+    """Was: LIVE refused while a working order rested."""
     config, pair, legs = ready
     pair.order_type = OrderType.LIMIT
     coordinator = engine(config, legs)
     md = coordinator.market[pair.key]
     coordinator.click(pair.key, SpreadSide.BUY, md['short_spread'] - 1.0)
+    [order] = coordinator.book.orders(pair.key)
+    live(coordinator, pair)
+    coordinator.poll_once()
+    assert coordinator.book.orders(pair.key) == [order]     # left resting
+    assert order.is_working
+
+
+def test_a_remote_order_is_still_refused_on_a_LIVE_ladder(ready):
+    """Telegram never trades beside the Algo: a rest-only (remote)
+    order on a LIVE ladder is refused on the engine, in words."""
+    config, pair, legs = ready
+    pair.order_type = OrderType.LIMIT
+    coordinator = engine(config, legs)
+    live(coordinator, pair)
+    md = coordinator.market[pair.key]
+    answer = coordinator.click(pair.key, SpreadSide.BUY,
+                               md['short_spread'] - 1.0, rest_only=True)
+    assert answer['ok'] is False and 'LIVE' in answer['reason']
+    assert coordinator.book.orders(pair.key) == []
+    # The CONTROL: the Algo off, the same remote order rests.
+    coordinator.set_algo(pair.key, 'NONE')
+    answer = coordinator.click(pair.key, SpreadSide.BUY,
+                               md['short_spread'] - 1.0, rest_only=True)
+    assert answer.get('ok'), answer
     assert coordinator.book.orders(pair.key)
-    answer = coordinator.set_algo(pair.key, 'ALGO', mode='LIVE',
-                                  confirmed=True)
-    assert answer['ok'] is False and 'working order' in answer['reason']
-    # The control: cancelled, and LIVE is allowed.
-    coordinator.cancel_where(pair.key)
-    assert coordinator.set_algo(pair.key, 'ALGO', mode='LIVE',
-                                confirmed=True)['ok']
+
+
+def test_a_remote_order_never_rests_beside_an_Algo_position(ready):
+    """A click never closes the Algo's position, so a remote "closing"
+    order beside it would OPEN: refused, Algo LIVE or not."""
+    config, pair, legs = ready
+    pair.order_type = OrderType.LIMIT
+    coordinator = engine(config, legs)
+    live(coordinator, pair)
+    quote_b(legs, STRETCH)
+    coordinator.poll_once()
+    [algo_trade] = coordinator.book.positions(pair.key)
+    coordinator.set_algo(pair.key, 'ALGO', mode='DRY_RUN',
+                         off_action='manual')
+    algo_trade.source = ALGO_SOURCE           # unmanaged, still the Algo's
+    md = coordinator.market[pair.key]
+    answer = coordinator.click(pair.key, SpreadSide.BUY,
+                               md['short_spread'] - 1.0, rest_only=True)
+    assert answer['ok'] is False and 'Algo position' in answer['reason']
+    assert coordinator.book.orders(pair.key) == []
+    # The CONTROL: the same position, the trader's - a closing order
+    # from the phone rests.
+    algo_trade.source = MANUAL
+    answer = coordinator.click(pair.key, SpreadSide.BUY,
+                               md['short_spread'] - 1.0, rest_only=True)
+    assert answer.get('ok'), answer
 
 
 def test_leaving_LIVE_with_a_position_asks_what_to_do_with_it(ready):
@@ -372,3 +523,88 @@ def test_a_failed_exit_is_retried_at_a_pace(ready):
     clock.now += 5
     coordinator.poll_once()
     assert len(fake.left) == 2
+
+
+# -- who owns what, across a restart ------------------------------------------
+
+
+def test_ownership_survives_a_restart_and_LIVE_adopts_only_its_own(
+        ready, tmp_path):
+    config, pair, legs = ready
+    pair.order_type = OrderType.MARKET
+    path = str(tmp_path / 'trader.db')
+    first = engine(config, legs, store=Store(path))
+    live(first, pair)
+    quote_b(legs, STRETCH)
+    first.poll_once()
+    [algo_trade] = first.book.positions(pair.key)
+    md = first.market[pair.key]
+    assert first.click(pair.key, SpreadSide.SELL, md['short_spread']).get('ok')
+    [manual] = [p for p in first.book.positions(pair.key)
+                if p.position_id != algo_trade.position_id]
+
+    second = engine(config, legs, store=Store(path))
+    second.recover()
+    owners = {p.position_id: p.source for p in second.book.positions(pair.key)}
+    assert owners == {algo_trade.position_id: ALGO_SOURCE,
+                      manual.position_id: MANUAL}
+    assert second.algos.is_on(pair.key) is False          # OFF after restart
+    row = second.snapshot()['pairs'][pair.key]
+    assert row['algo_unmanaged'] == [algo_trade.position_id]
+
+    live(second, pair)
+    assert second.algos.owned(pair.key) == {algo_trade.position_id}
+    quote_b(legs, BACK)
+    second.poll_once()
+    second.poll_once()
+    left = second.book.positions(pair.key)
+    assert [p.position_id for p in left] == [manual.position_id]
+    assert left[0].source == MANUAL
+
+
+@pytest.mark.parametrize('stored', [None, '', 'algo', 'SOMETHING'])
+def test_a_recovered_position_whose_owner_is_not_known_is_never_the_Algos(
+        ready, tmp_path, stored):
+    import sqlite3
+    config, pair, legs = ready
+    path = str(tmp_path / 'trader.db')
+    first = engine(config, legs, store=Store(path))
+    live(first, pair)
+    quote_b(legs, STRETCH)
+    first.poll_once()
+    [held] = first.book.positions(pair.key)
+    with sqlite3.connect(path) as db:
+        db.execute('UPDATE positions SET source = ? WHERE position_id = ?',
+                   (stored, held.position_id))
+
+    second = engine(config, legs, store=Store(path))
+    second.recover()
+    [back] = second.book.positions(pair.key)
+    assert back.source == MANUAL
+    live(second, pair)
+    assert second.algos.owned(pair.key) == set()
+    quote_b(legs, BACK)
+    second.poll_once()
+    second.poll_once()
+    assert back.is_open                          # the Algo never closes it
+
+
+def test_CONTROL_a_recovered_position_tagged_ALGO_is_adopted(ready, tmp_path):
+    import sqlite3
+    config, pair, legs = ready
+    path = str(tmp_path / 'trader.db')
+    first = engine(config, legs, store=Store(path))
+    live(first, pair)
+    quote_b(legs, STRETCH)
+    first.poll_once()
+    [held] = first.book.positions(pair.key)
+    with sqlite3.connect(path) as db:
+        db.execute('UPDATE positions SET source = ? WHERE position_id = ?',
+                   (ALGO_SOURCE, held.position_id))
+    second = engine(config, legs, store=Store(path))
+    second.recover()
+    live(second, pair)
+    assert second.algos.owned(pair.key) == {held.position_id}
+    quote_b(legs, BACK)
+    second.poll_once()
+    assert second.book.positions(pair.key) == []

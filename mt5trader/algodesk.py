@@ -16,11 +16,15 @@ Rules this module keeps:
 - **The switch is per ladder, in memory, and OFF at every start.** It
   is never written to the config: an algo nobody turned on today is an
   algo nobody is watching.
-- **Algo or Manual, never both.** `manual_order_refusal` is what the
-  click path consults: while a ladder's Algo is LIVE, a NEW manual
-  order on it is refused in words. In DRY_RUN it refuses nothing. A
-  close is never refused here — CLOSE ALL, flatten and closing a
-  position by hand do not come through it.
+- **A manual trade may sit beside a LIVE Algo.** Clicks on the ladder
+  are taken while its Algo is LIVE. LIVE manages only the positions it
+  owns (`run.mine`: its entries, and the ALGO-tagged positions it
+  adopted going LIVE) - `observe` hands the signal nothing else, so it
+  never exits, adds to, averages or counts a manual trade. A manual
+  opposite click covers manual positions only
+  (`Book.positions_to_reduce`); CLOSE ALL and Close @ LMT close both.
+  A REMOTE order (Telegram, `remote_order_refusal`) is still refused on
+  a LIVE ladder: nothing from a phone goes on beside the Algo.
 - **The day's limits** — trades, a losing run, the money lost — stop
   ENTRIES for the rest of the broker's day and say which. Exits carry
   on whatever is hit.
@@ -288,20 +292,20 @@ class AlgoDesk:
                 logging.error('could not clear the warm-up: %s', e)
         return {'ok': True, 'pair': key, 'on': False}
 
-    def manual_order_refusal(self, key):
-        """Why a NEW manual order on this ladder is refused, or None.
+    def remote_order_refusal(self, key):
+        """Why a REMOTE order (the Telegram desk's resting order) on
+        this ladder is refused, or None.
 
-        "Algo or Manual, never both", enforced on the ORDER PATH — not
-        only on the screen, where a keyboard shortcut or a second
-        browser would walk round it. Only LIVE refuses: in DRY_RUN the
-        Algo sends nothing and the trader keeps the ladder.
+        A trader at the screen may trade by hand beside a LIVE Algo;
+        a phone may not: nobody is at the ladder to see the two side by
+        side. Only LIVE refuses. A close never comes through here.
         """
         run = self._runs.get(key)
         if run is None or run.mode != algo_module.LIVE:
             return None
-        return ('the Algo is trading this ladder (LIVE) — manual orders are '
-                'off. CLOSE ALL and the positions list still close; turn the '
-                'Algo off to trade by hand.')
+        return ('the Algo is trading this ladder (LIVE) - from Telegram it '
+                'takes no orders; trade by hand beside it at the screen, or '
+                'turn the Algo off.')
 
     def owned(self, key):
         """The position ids this ladder's Algo owns now."""
@@ -338,6 +342,16 @@ class AlgoDesk:
             # band stays, the rules change on this pass.
             run.params = params
             run.signal.params = params
+        if run.mode == algo_module.LIVE:
+            # LIVE manages ITS OWN positions only - those it owns
+            # (`run.mine`: its entries, and the ALGO-tagged positions
+            # it adopted going LIVE). A manual position beside it on
+            # the same ladder - or an ALGO-tagged one it has not
+            # adopted, or one whose owner is unknown - is not its to
+            # exit, add to, average, stop or count. In SIGNALS it reads
+            # the trader's positions: it sends nothing.
+            positions = [p for p in positions or ()
+                         if p.get('position_id') in run.mine]
         now = self.clock()
         gates = dict(gates or {})
         self._settle_day(run, gates.get('day'), positions)
