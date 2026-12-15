@@ -2537,10 +2537,23 @@
     Array.prototype.forEach.call(
       pane.querySelectorAll('input, select, textarea'),
       function (input) { input.dataset.touched = ''; });
+    // LOCKED UNTIL IT SAYS WHAT IS IN FORCE. A box typed into before
+    // the reads land was half-written by the fill: Playwright's fill
+    // selects, the saved '2' arrives, then '0' is inserted after it -
+    // TP 0 saved as 20. A trader quick off the mark does the same. And
+    // Apply pressed early saved whatever the last open left behind.
+    // Close stays live. Only the latest open may unlock.
+    var opened = String((Number(pane.dataset.openSeq) || 0) + 1);
+    pane.dataset.openSeq = opened;
+    lockLadderSettings(pane, true);
     Promise.all([
       fetch('/api/pairs').then(function (r) { return r.json(); }),
       fetch('/api/settings').then(function (r) { return r.json(); })
     ]).then(function (answers) {
+      if (pane.dataset.openSeq !== opened) { return; }   // a newer open
+      // Unlocked BEFORE the fill, in the same task: nothing can type in
+      // between, and the fill's own disabling (the expiry rows) stands.
+      lockLadderSettings(pane, false);
       var saved = ((answers[0] || {}).pairs || {})[key] || {};
       var settings = (answers[1] || {}).settings || {};
       var live = (state.snapshot.pairs || {})[key] || {};
@@ -2634,8 +2647,52 @@
       clipNote(pane, live);
       measuredSlippageInto(pane);
     }).catch(function (e) {
-      toast('could not read this pair: ' + e);
+      // Still locked if the reads failed: the boxes hold the LAST
+      // open's values, and saving those is not what anybody typed.
+      toast('could not read this pair - close and reopen to edit: ' + e);
+      if (pane.dataset.openSeq === opened) {
+        loadingNote(pane, 'Load failed \u2014 reopen', true);
+      }
     });
+  }
+
+  function lockLadderSettings(pane, locked) {
+    /* Every control in the body, and Apply. Only what this lock
+     * disabled is re-enabled: a field the form disables for its own
+     * reasons stays disabled. */
+    Array.prototype.forEach.call(
+      pane.querySelectorAll('.ls-body input, .ls-body select, '
+                            + '.ls-body textarea, .ls-body button, .ls-save'),
+      function (control) {
+        if (locked) {
+          if (!control.disabled) {
+            control.disabled = true;
+            control.dataset.loadLock = '1';
+          }
+        } else if (control.dataset.loadLock) {
+          control.disabled = false;
+          delete control.dataset.loadLock;
+        }
+      });
+    pane.classList.toggle('ls-loading', !!locked);
+    loadingNote(pane, locked ? 'Loading\u2026' : '');
+  }
+
+  function loadingNote(pane, text, failed) {
+    /* Said in the header, beside the pair: greyed boxes alone read as
+     * a broken form, not one that is on its way. */
+    var head = pane.querySelector('.ls-head');
+    if (!head) { return; }
+    var note = head.querySelector('.ls-loading-note');
+    if (!note) {
+      note = document.createElement('span');
+      note.className = 'ls-loading-note';
+      var pair = head.querySelector('.ls-pair');
+      head.insertBefore(note, pair ? pair.nextSibling : null);
+    }
+    note.textContent = text;
+    note.hidden = !text;
+    note.classList.toggle('failed', !!failed);
   }
 
   function clipNote(pane, live) {

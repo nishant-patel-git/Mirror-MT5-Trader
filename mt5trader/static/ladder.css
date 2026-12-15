@@ -1840,6 +1840,18 @@ td.bid.ticked, td.ask.ticked { animation: size-tick 320ms ease-out; }
   border-bottom: 1px solid var(--frame-line);
 }
 .ladder-settings .ls-head .ls-pair { color: var(--frame-muted); flex: 1; }
+.ladder-settings .ls-head .ls-loading-note {
+  color: var(--frame-muted); font-style: italic; margin-right: 8px;
+  white-space: nowrap;
+}
+.ladder-settings .ls-head > b { white-space: nowrap; }
+.ladder-settings .ls-head .ls-pair {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.ladder-settings .ls-head .ls-loading-note.failed {
+  color: #e5534b; font-style: normal; font-weight: 600;
+}
+.ladder-settings .ls-head .ls-loading-note[hidden] { display: none; }
 .ladder-settings .ls-body {
   flex: 1 1 auto;
   min-height: 0;

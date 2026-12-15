@@ -64,7 +64,7 @@ from mt5trader.leg_runner import LegServer                       # noqa: E402
 from mt5trader.legs import RemoteLeg                             # noqa: E402
 from mt5trader.models import OrderSide                           # noqa: E402
 from mt5trader.webapp import create_app                          # noqa: E402
-from test_ui_browser import chromium_path                        # noqa: E402
+from test_ui_browser import QUIET_MARKET_ALERTS, chromium_path  # noqa: E402,E501
 
 
 class Desk:
@@ -275,6 +275,7 @@ def browser_page(desk):
         page = browser.new_page(viewport={'width': 1400, 'height': 900})
         errors = []
         page.on('pageerror', lambda error: errors.append(str(error)))
+        page.add_init_script(QUIET_MARKET_ALERTS)
         page.goto(url)
         page.wait_for_selector('.ladder .grid tbody tr', timeout=15000)
         page.errors = errors

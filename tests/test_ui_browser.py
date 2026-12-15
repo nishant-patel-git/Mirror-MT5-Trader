@@ -329,6 +329,29 @@ def chromium_path():
     return None
 
 
+#: The market-session pop-ups ("London opens in 7m - expect volatility")
+#: are real, and they fire on the WALL CLOCK. A run that lands within ten
+#: minutes of an open had one appear first, and every test that reads
+#: "the toast" read that instead of its own - then skipped its clean-up,
+#: and broke the test after it too (CI, 07:53 UTC). So each page starts
+#: with them counted as already said, the way the app remembers them
+#: itself, and the session tests switch that off while they stand the
+#: clock where they want it.
+QUIET_MARKET_ALERTS = """
+(() => {
+    window.__quietMarketAlerts = true;
+    const realGet = Storage.prototype.getItem;
+    Storage.prototype.getItem = function (key) {
+        if (window.__quietMarketAlerts && typeof key === 'string' &&
+                key.indexOf('mkt:') === 0) {
+            return '1';
+        }
+        return realGet.call(this, key);
+    };
+})();
+"""
+
+
 @pytest.fixture(scope='module')
 def page(server):
     url, paths = server
@@ -348,6 +371,7 @@ def page(server):
         page.on('pageerror', lambda error: errors.append(str(error)))
         page.on('console', lambda message: errors.append(message.text)
                 if message.type == 'error' else None)
+        page.add_init_script(QUIET_MARKET_ALERTS)
         page.goto(url)
         page.wait_for_selector('.ladder .grid tbody tr')
         page.errors = errors
@@ -1160,6 +1184,106 @@ def test_a_cost_typed_on_one_ladder_is_saved_to_THAT_pair(page):
 
     page.evaluate('() => { window.fetch = window.__realFetch; }')
     page.evaluate("() => document.getElementById('toasts').innerHTML = ''")
+
+
+HOLD_THE_PAIRS_READ = """() => {
+    window.__realFetch = window.__realFetch || window.fetch;
+    window.__releasePairs = null;
+    window.fetch = function (url, options) {
+        if (String(url) === '/api/pairs' &&
+                !(options && options.method === 'POST')) {
+          return new Promise(function (resolve) {
+            window.__releasePairs = function () {
+              resolve(window.__realFetch(url, options));
+            };
+          });
+        }
+        return window.__realFetch(url, options);
+    };
+}"""
+
+
+def test_a_box_typed_into_before_the_form_loads_is_not_half_overwritten(
+        page):
+    """CI, live: TP typed as 0 and saved as 20. Playwright's fill selects
+    the box, the form's own read lands and writes the saved 2, and the
+    0 goes in after it. A trader who types before the form has loaded
+    does the same. The form is now LOCKED until it shows what is in
+    force: nothing to type into, no Apply. The control: once the read
+    lands, the same box and Apply work, and 0 is saved as 0."""
+    open_ladder(page)
+    page.evaluate(HOLD_THE_PAIRS_READ)
+    try:
+        page.click('.ladder .ladder-cog')
+        page.wait_for_selector('.ladder .ls-tp', timeout=WAIT)
+        # The race, step by step, while the read is held.
+        page.focus('.ladder .ls-tp')
+        page.keyboard.press('Control+A')
+        assert page.is_disabled('.ladder .ls-tp')
+        assert page.is_disabled('.ladder .ls-save')
+        assert page.is_enabled('.ladder .ls-close')   # a way out stays
+        # ...and it SAYS so, rather than looking broken.
+        assert 'Loading' in page.text_content(
+            '.ladder .ls-head .ls-loading-note')
+        page.wait_for_function('() => !!window.__releasePairs',
+                               timeout=WAIT)
+        page.evaluate('() => window.__releasePairs()')
+        page.wait_for_function(
+            "() => !document.querySelector('.ladder .ladder-settings')"
+            ".classList.contains('ls-loading')", timeout=WAIT)
+        filled = page.input_value('.ladder .ls-tp')
+        page.keyboard.insert_text('0')
+        # Never the fill with the keystroke glued on.
+        assert page.input_value('.ladder .ls-tp') == filled
+        assert filled != '' and not filled.endswith('0')
+
+        # The control: loaded, it is the trader's again.
+        assert page.is_hidden('.ladder .ls-head .ls-loading-note')
+        assert page.is_enabled('.ladder .ls-tp')
+        assert page.is_enabled('.ladder .ls-save')
+        page.evaluate(SPY_ON_PAIR_SAVE)
+        page.fill('.ladder .ls-tp', '0')
+        page.click('.ladder .ls-save')
+        page.wait_for_function("() => window.__sent !== null", timeout=WAIT)
+        assert page.evaluate('() => window.__sent')[
+            'tp_target_pct_of_margin'] == 0
+    finally:
+        page.evaluate('() => { window.fetch = window.__realFetch; }')
+        page.evaluate("() => document.getElementById('toasts')"
+                      ".innerHTML = ''")
+        page.evaluate("() => document.querySelectorAll('.ladder-settings')"
+                      ".forEach(p => p.hidden = true)")
+
+
+def test_a_form_that_could_not_be_read_stays_locked_and_says_why(page):
+    """The read failed: the boxes still hold the LAST open's values, and
+    Apply would save those as if they had been typed. Locked, and the
+    header says what happened."""
+    open_ladder(page)
+    page.evaluate("""() => {
+        window.__realFetch = window.__realFetch || window.fetch;
+        window.fetch = function (url, options) {
+            if (String(url) === '/api/pairs' &&
+                    !(options && options.method === 'POST')) {
+              return Promise.reject(new Error('engine down'));
+            }
+            return window.__realFetch(url, options);
+        };
+    }""")
+    try:
+        page.click('.ladder .ladder-cog')
+        page.wait_for_selector('.ladder .ls-loading-note.failed',
+                               timeout=WAIT)
+        assert 'reopen' in page.text_content('.ladder .ls-loading-note')
+        assert page.is_disabled('.ladder .ls-tp')
+        assert page.is_disabled('.ladder .ls-save')
+        assert page.is_enabled('.ladder .ls-close')
+    finally:
+        page.evaluate('() => { window.fetch = window.__realFetch; }')
+        page.evaluate("() => document.getElementById('toasts')"
+                      ".innerHTML = ''")
+        page.evaluate("() => document.querySelectorAll('.ladder-settings')"
+                      ".forEach(p => p.hidden = true)")
 
 
 def test_the_rail_carries_no_form_the_market_can_outrun(page):
@@ -6564,6 +6688,7 @@ def test_a_derive_that_found_nothing_reads_as_a_sentence(page):
 def _sessions_at(page, iso):
     """Stand the sessions clock at `iso` (UTC) and repaint."""
     page.evaluate("""(iso) => {
+        window.__quietMarketAlerts = false;
         window.MT5Sessions.now = () => new Date(iso);
         window.MT5Sessions.tick();
     }""", iso)
@@ -6582,6 +6707,7 @@ def _clear_session_alerts(page):
 def _restore_sessions_clock(page):
     page.evaluate("""() => {
         window.MT5Sessions.now = () => new Date();
+        window.__quietMarketAlerts = true;
         window.MT5Sessions.tick();
         document.getElementById('toasts').innerHTML = '';
         document.getElementById('mkt-panel').hidden = true;
