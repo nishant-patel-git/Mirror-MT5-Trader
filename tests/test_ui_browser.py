@@ -5667,41 +5667,125 @@ def _click_a_bid(page):
                   "'.ladder .grid tbody td.bid').click()")
 
 
-def test_a_LIVE_ladder_is_locked_and_says_so(page):
-    """Algo or Manual, never both — on the SCREEN, not only in the
-    engine. While LIVE the ways in are off (and a click on the grid
-    sends nothing), the ladder says why, and the ways out stay."""
+def test_a_LIVE_ladder_still_trades_by_hand_and_says_how(page):
+    """Was: a LIVE ladder was locked. A manual trade may now sit beside
+    the LIVE Algo's: the ladder says so in a strip above it - your
+    clicks never close the Algo's trade, CLOSE ALL closes both - and the
+    ways in stay on: a click on the grid is sent."""
     open_ladder(page)
     try:
         _ladder_with_algo(page, 'LIVE')
-        page.wait_for_selector('.ladder .algo-lock:not([hidden])',
+        page.wait_for_selector('.ladder .algo-lock.beside:not([hidden])',
                                timeout=WAIT)
-        assert 'manual orders are off' in page.text_content(
-            '.ladder .algo-lock')
-        # A strip ABOVE the ladder, never in place of it: the prices are
-        # still the thing the trader is watching.
+        note = page.text_content('.ladder .algo-lock')
+        assert 'trade by hand beside it' in note
+        assert "never close the Algo's trade" in note
+        # A strip ABOVE the ladder, never in place of it.
         grid = page.locator('.ladder .grid').bounding_box()
         assert grid['width'] > 200 and grid['height'] > 200, grid
         lock = page.locator('.ladder .algo-lock').bounding_box()
         assert lock['y'] + lock['height'] <= grid['y'] + 1
-        assert page.is_disabled('.ladder .buy-touch')
-        assert page.is_disabled('.ladder .sell-touch')
-        assert page.is_disabled('.ladder .keypad .qty')
-        # A close is never withheld.
+        assert page.locator('.window.ladder.algo-live').count() == 0
+        assert page.is_enabled('.ladder .buy-touch')
+        assert page.is_enabled('.ladder .sell-touch')
+        assert page.is_enabled('.ladder .keypad .qty')
         assert page.is_enabled('.ladder .flatten')
         assert page.is_enabled('.ladder .close-limit-go')
 
         page.evaluate(SPY_ON_COMMANDS)
-        page.evaluate("() => { document.getElementById('toasts')"
-                      ".innerHTML = ''; }")
+        page.evaluate("() => { window.MT5Trader.state.snapshot"
+                      ".confirm_market_clicks = false; }")
         _click_a_bid(page)
-        page.wait_for_selector('.toast:has-text("manual orders are off")',
-                               timeout=WAIT)
-        assert not page.evaluate(
-            "() => window.__commands.some(c => c.kind === 'click')")
+        page.wait_for_function(
+            "() => window.__commands.some(c => c.kind === 'click')",
+            timeout=WAIT)
     finally:
         page.evaluate('() => { window.fetch = window.__realFetch || '
                       'window.fetch; }')
+        _algo_off(page)
+
+
+def _one_click_command(page):
+    """The command one click on the grid's first bid sends."""
+    page.evaluate(SPY_ON_COMMANDS)
+    page.evaluate("() => { window.MT5Trader.state.snapshot"
+                  ".confirm_market_clicks = false; }")
+    _click_a_bid(page)
+    page.wait_for_function(
+        "() => window.__commands.some(c => c.kind === 'click')",
+        timeout=WAIT)
+    page.evaluate('() => { window.fetch = window.__realFetch || '
+                  'window.fetch; }')
+    return [c for c in page.evaluate('() => window.__commands')
+            if c['kind'] == 'click']
+
+
+def test_a_click_under_LIVE_sends_the_same_command_as_with_LIVE_off(page):
+    """The desktop ladder's click path does not change under LIVE: the
+    same click, with the Algo off and then LIVE, sends the same
+    command."""
+    open_ladder(page)
+    try:
+        _algo_off(page)
+        off = _one_click_command(page)
+        _ladder_with_algo(page, 'LIVE')
+        on = _one_click_command(page)
+        assert len(off) == 1 and off == on, (off, on)
+    finally:
+        page.evaluate('() => { window.fetch = window.__realFetch || '
+                      'window.fetch; }')
+        _algo_off(page)
+
+
+def _two_owners():
+    return [_open_position(position_id='PA', side='SELL', quantity=1.0,
+                           entry_spread=59.30, source='ALGO'),
+            _open_position(position_id='PM', side='BUY', quantity=2.0,
+                           entry_spread=59.05, source='MANUAL')]
+
+
+def test_the_ladder_footer_tags_the_Algos_position_and_the_manual_one(
+        page):
+    """Beside a LIVE Algo the trader sees, on the ladder itself, which
+    position is the Algo's and which is theirs - each tagged, each with
+    its own net and entry - and the positions list says the same."""
+    open_ladder(page)
+    publisher = page.paths['publisher']
+    try:
+        _ladder_with_algo(page, 'LIVE')
+        publisher.positions = _two_owners()
+        publisher.net_position = 1.0
+        publisher.publish()
+        page.wait_for_selector('.ladder .footer .owners:not([hidden]) '
+                               '.owner-manual', timeout=WAIT)
+        algo_tag = page.text_content('.ladder .footer .owner-algo')
+        manual_tag = page.text_content('.ladder .footer .owner-manual')
+        assert 'ALGO' in algo_tag and '-1' in algo_tag and '59.3' in algo_tag
+        assert 'MANUAL' in manual_tag and '+2' in manual_tag
+        assert '59.05' in manual_tag
+        page.evaluate("""() => { const s = window.MT5Trader.state;
+            s.open = ['monitor:']; s.monitorTab = 'positions';
+            window.MT5Trader.render(); }""")
+        page.wait_for_selector('.monitor tr[data-position="PA"] .who-algo',
+                               timeout=WAIT)
+        assert page.text_content(
+            '.monitor tr[data-position="PM"] .who-tag') == 'MANUAL'
+
+        # The CONTROL: the Algo off, a manual position only - the
+        # footer says nothing new.
+        _algo_off(page)
+        publisher.positions = _two_owners()[1:]
+        publisher.publish()
+        page.wait_for_function(
+            "() => { const o = document.querySelector("
+            "'.ladder .footer .owners'); return o && o.hidden; }",
+            timeout=WAIT)
+    finally:
+        page.evaluate("""() => { const s = window.MT5Trader.state;
+            s.open = []; window.MT5Trader.render(); }""")
+        publisher.positions = None
+        publisher.net_position = 0.0
+        publisher.publish()
         _algo_off(page)
 
 

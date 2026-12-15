@@ -271,12 +271,17 @@ as before — it adds a reading, not a lock; LIVE takes the ladder over (below).
   ticket, through the same executor a click uses, at its own **Algo qty**
   (spreads; one spread = the ladder's Leg A / Leg B lots — 0.01 for testing).
   One position at a time.
-- **Algo or Manual, never both.** While a ladder is LIVE a new manual order on
-  it is refused on the engine, in words; CLOSE ALL and the positions list still
-  close. LIVE is refused while the ladder holds a manual position or a working
-  order. Turning LIVE off with a position asks: close it now, or hand it to
-  manual. A restart comes back OFF; the Algo's position is shown as not
-  managed until LIVE adopts it again.
+- **Manual beside a LIVE Algo.** A LIVE ladder still takes your clicks, the
+  same way as with the Algo off, and LIVE can be switched on beside your
+  positions and working orders. Each position is tagged ALGO or MANUAL (on the
+  ladder's footer and in the positions list), the tag survives a restart, and
+  the Algo manages only its own: it never exits, adds to, averages or counts a
+  manual trade, and your opposite click never closes the Algo's (its Flatten,
+  Close @ LMT and CLOSE ALL do). Max positions caps a click on everything the
+  ladder holds; the Algo's add counts only its own. From Telegram a LIVE
+  ladder takes no order. Turning LIVE off with a position asks: close it now,
+  or hand it to manual. A restart comes back OFF; the Algo's position is shown
+  as not managed until LIVE adopts it again.
 - **The day's limits** stop entries (never exits) for the rest of the day: max
   trades (10), losses in a row (3), and a daily loss limit (off until set). A
   refused entry waits out the cooldown; a failed exit is retried every 5s.

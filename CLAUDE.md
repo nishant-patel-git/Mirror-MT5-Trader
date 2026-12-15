@@ -28,9 +28,16 @@ from.
   never touches a position it cannot explain.
 - **Automatic orders come ONLY from a ladder's Algo in LIVE.** LIVE is
   per ladder, confirmed every time it is switched on, and OFF after
-  every restart; Signals (DRY_RUN) signals and sends nothing - the trader trades. While a ladder is
-  LIVE it takes NO new manual orders (closes still work), and LIVE is
-  refused on a ladder holding a manual position or a working order.
+  every restart; Signals (DRY_RUN) signals and sends nothing - the trader trades. A ladder whose
+  Algo is LIVE still takes manual orders from the screen, through the
+  same click path as with the Algo off, and LIVE may be switched on
+  beside manual positions and working orders. Each position is tagged
+  ALGO or MANUAL, the tag is persisted and recovered, and anything not
+  tagged ALGO (an unknown owner included) is the trader's: the Algo
+  adopts, exits, stops, adds to, averages and counts ONLY its own, and
+  a manual opposite click never closes an ALGO position (its Flatten,
+  Close @ LMT and CLOSE ALL do). From Telegram a LIVE ladder still
+  takes no order.
   The Algo trades through the same executor a click uses: MARKET both
   legs in, closes by TICKET. It never enters while it is collecting
   candles, or past a filter it has switched on (edge, regime,

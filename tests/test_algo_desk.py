@@ -258,9 +258,12 @@ def test_LIVE_is_never_implied_it_has_to_be_confirmed(config, pair, legs):
     # The control: confirmed, it goes LIVE.
     assert coordinator.algos.turn_on(pair, mode='LIVE', confirmed=True)['ok']
     assert coordinator.algos.mode(pair.key) == 'LIVE'
-    # And a dry run never takes the ladder from the trader.
+    # LIVE refuses a REMOTE (Telegram) order only - a dry run refuses
+    # nothing, and the screen's clicks are never refused for LIVE.
+    assert coordinator.algos.remote_order_refusal(pair.key)
     coordinator.algos.turn_on(pair, mode='DRY_RUN')
-    assert coordinator.algos.manual_order_refusal(pair.key) is None
+    assert coordinator.algos.mode(pair.key) == 'DRY_RUN'
+    assert coordinator.algos.remote_order_refusal(pair.key) is None
 
 
 def test_an_unknown_algo_is_refused_not_ignored(config, pair, legs):

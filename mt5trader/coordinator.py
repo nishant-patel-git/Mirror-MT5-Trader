@@ -1022,8 +1022,10 @@ class Coordinator:
         `confirmed` every time. The other two choices are the Fair
         Spread window, which IS the pair's saved setting.
 
-        Algo or Manual, never both: LIVE is refused on a ladder with a
-        MANUAL position or a working order. Leaving LIVE while the Algo
+        A manual trade may sit beside a LIVE Algo: LIVE is allowed with
+        manual positions or working orders on the ladder, and adopts
+        neither - it manages only the ALGO-tagged positions it adopts
+        here and the ones it opens. Leaving LIVE while the Algo
         holds a position needs `off_action` — 'close' it now, or hand it
         to 'manual' — because a position nobody manages is the worst of
         the three.
@@ -1046,13 +1048,10 @@ class Coordinator:
                 if not handed.get('ok'):
                     return dict(handed, pair=pair_key, algo=None)
             if chosen == algo_module.ALGO:
-                if mode == algo_module.LIVE:
-                    refusal = self._live_refusal(pair)
-                    if refusal:
-                        answer = {'ok': False, 'pair': pair_key,
-                                  'reason': refusal}
-                        self._record_switch(pair_key, chosen, mode, answer)
-                        return dict(answer, algo=None)
+                # Only what is TAGGED ALGO is adopted. A manual position,
+                # a working order, and a position whose owner is not
+                # known (an untagged or unreadable row reads MANUAL) stay
+                # the trader's: the Algo never manages them.
                 adopt = [p.position_id for p in self.book.positions(pair_key)
                          if getattr(p, 'source', MANUAL) == ALGO_SOURCE]
                 answer = self.algos.turn_on(pair, mode, confirmed,
@@ -1074,22 +1073,6 @@ class Coordinator:
                              ok=answer.get('ok'), reason=answer.get('reason'))
         except Exception as e:
             logging.error('could not record the Algo switch: %s', e)
-
-    def _live_refusal(self, pair):
-        """Why this ladder cannot go LIVE, in words, or None."""
-        manual = [p for p in self.book.positions(pair.key)
-                  if getattr(p, 'source', MANUAL) != ALGO_SOURCE]
-        if manual:
-            net = sum(p.quantity if p.side is SpreadSide.BUY else -p.quantity
-                      for p in manual)
-            return (f'{pair.key} has {len(manual)} manual position(s) open '
-                    f'({net:+g} spreads) — Algo or Manual, never both. Close '
-                    f'them first.')
-        working = self.book.orders(pair.key)
-        if working:
-            return (f'{pair.key} has {len(working)} working order(s) — '
-                    f'cancel them before the Algo trades this ladder.')
-        return None
 
     def _hand_back(self, pair, off_action):
         """The Algo is leaving LIVE: what happens to what it holds."""
@@ -2609,10 +2592,13 @@ class Coordinator:
         _entry_gate`); these two stand in for the trade's size gate.
         Its SIZE is judged exactly as the trade's is - by the executor
         that would send it, or, sized by margin, by whether MT5 has
-        priced it. Its LIMIT is the ladder's `max_positions`, the cap a
-        click obeys: the Algo's first trade never meets it (LIVE starts
-        flat of manual positions), and an add that would hold more than
-        the ladder allows is not sent. Nothing here decides an exit."""
+        priced it. Its LIMIT is the ladder's `max_positions`, counted in
+        the ALGO's own positions only while it is LIVE: a manual trade
+        beside it is the trader's and does not use up the Algo's room
+        (as `_add_room` counts only the Algo's fills). In SIGNALS the
+        Algo reads the trader's positions, and counts them all. A
+        manual CLICK still counts every position, the Algo's included
+        (`_over_position_limit`). Nothing here decides an exit."""
         params = algo_module.params_for(pair)
         if not params['add_on']:
             return None, None
@@ -2626,9 +2612,17 @@ class Coordinator:
                 size = (self.executor.size(pair, md, qty) or {}).get(
                     'reason')
         limit = getattr(pair, 'max_positions', None)
-        held = len(self.book.positions(pair.key))
-        working = len([o for o in self.book.orders(pair.key)
-                       if not o.position_id])
+        if self.algos.mode(pair.key) == algo_module.LIVE:
+            # The Algo's own: it opens at MARKET, so it has no working
+            # opening order of its own to count either.
+            mine = self.algos.owned(pair.key)
+            held = len([p for p in self.book.positions(pair.key)
+                        if p.position_id in mine])
+            working = 0
+        else:
+            held = len(self.book.positions(pair.key))
+            working = len([o for o in self.book.orders(pair.key)
+                           if not o.position_id])
         over = None
         if limit and held + working + 1 > limit:
             over = (f'{held} open position{"s" if held != 1 else ""} - '
@@ -3246,7 +3240,8 @@ class Coordinator:
                 # the copy a phone read seconds ago - a level at or
                 # through the market would fill at once, with nobody at
                 # the screen to see it.
-                refusal = (self._not_resting(pair_key, side, level) or
+                refusal = (self.algos.remote_order_refusal(pair_key) or
+                           self._not_resting(pair_key, side, level) or
                            self._not_one_at_a_time(pair_key, side, quantity))
                 if refusal:
                     answer = self._refuse(pair_key, side, level, refusal)
@@ -3309,6 +3304,15 @@ class Coordinator:
             return 'no quantity given'
         positions = self.book.positions(pair_key)
         working = self.book.orders(pair_key)
+        if any(getattr(p, 'source', MANUAL) == ALGO_SOURCE
+               for p in positions):
+            # A click never closes the Algo's position
+            # (`Book.positions_to_reduce`), so a "closing" order from the
+            # phone would OPEN beside it. Its own Flatten, CLOSE ALL or
+            # the Algo close it.
+            return (f'{pair_key} holds an Algo position - a click never '
+                    f'closes it, so from Telegram nothing rests beside it: '
+                    f'close it with Flatten, or trade at the screen')
         if not positions:
             if working:
                 order = working[0]
@@ -3341,7 +3345,12 @@ class Coordinator:
         Only the OPENING part of a click is judged. A click that only
         closes - the opposite side, no bigger than what it can cover -
         is never refused: a guard must never prevent a close. The LIVE
-        Algo does not come through here; it holds one trade anyway.
+        Algo does not come through here (`_add_gates` is its own cap).
+
+        THE ALGO'S POSITIONS COUNT, and are never the click's to close
+        (`Book.positions_to_reduce`): an opposite click beside a LIVE
+        Algo's trade opens beside it, so they are counted as held. The
+        ladder's `max_positions` is the cap on everything it holds.
         """
         limit = getattr(pair, 'max_positions', None)
         if not limit:
@@ -3353,8 +3362,11 @@ class Coordinator:
             return None
         positions = self.book.positions(pair.key)
         same = [p for p in positions if p.side.value == want]
-        opposite = [p for p in positions if p.side.value != want]
-        stays = len(opposite)
+        algo_held = sum(1 for p in positions if p.side.value != want
+                        and getattr(p, 'source', MANUAL) == ALGO_SOURCE)
+        opposite = [p for p in positions if p.side.value != want
+                    and getattr(p, 'source', MANUAL) != ALGO_SOURCE]
+        stays = len(opposite) + algo_held
         if opposite and self.config.get('CLOSE_FIRST', True):
             # Reduce before opening: the click covers what is not
             # already working to close, oldest first.
@@ -3363,8 +3375,9 @@ class Coordinator:
                        for p in opposite)
             if qty <= free + 1e-9:
                 return None                    # a close, only a close
-            stays = sum(1 for p in opposite
-                        if self.book.armed_by_hand(p.position_id) > 1e-9)
+            stays = algo_held + sum(
+                1 for p in opposite
+                if self.book.armed_by_hand(p.position_id) > 1e-9)
         openers = [o for o in self.book.orders(pair.key)
                    if not o.position_id]
         held = len(same) + stays
@@ -3415,12 +3428,11 @@ class Coordinator:
         pair = self.config.pairs.get(pair_key)
         if pair is None:
             return {'ok': False, 'reason': f'no pair {pair_key}'}
-        # Algo or Manual, never both: while this ladder's Algo is LIVE a
-        # NEW manual order is refused here, in words. Dry run and off
-        # refuse nothing. Closes do not come through this path.
-        refusal = self.algos.manual_order_refusal(pair_key)
-        if refusal:
-            return self._refuse(pair_key, side, level, refusal)
+        # A manual order is taken whether or not this ladder's Algo is
+        # LIVE: the trader's trade sits beside the Algo's, which the
+        # click never closes (`Book.positions_to_reduce`) and the Algo
+        # never manages (`AlgoDesk.observe`). The order goes exactly as
+        # it would with the Algo off.
         refusal = self._over_position_limit(
             pair, side, pair.default_quantity if quantity is None
             else quantity)

@@ -3072,7 +3072,7 @@
         spreads = moneyToSpreads(row, 'BUY', spec[0], unit).spreads || null;
       }
       var beyond = cap !== null && spreads !== null && spreads > cap;
-      button.disabled = !!beyond || algoTrades(row);
+      button.disabled = !!beyond;
       button.title = beyond
         ? (unit === 'spreads' ? 'Qty ' + spec[0] : spec[1] + ' (' + spreads +
            ' spreads)') + ' is over what this pair can trade \u2014 it tops '
@@ -3193,21 +3193,17 @@
   }
 
   function algoTrades(row) {
-    /* This ladder's Algo is LIVE: it, and only it, places orders here. */
+    /* This ladder's Algo is LIVE: it places its own orders here, beside
+     * whatever the trader places by hand. */
     return !!(row && row.algo_on && row.algo_mode === 'LIVE');
   }
 
   function clickLevel(key, side, level) {
     var pair = state.snapshot.pairs[key] || {};
     // Every manual order on the screen comes through here — the grid,
-    // BUY/SELL, the B and S keys and the Market Grid. The ENGINE refuses
-    // it too; this only saves sending what will be refused.
-    if (algoTrades(pair)) {
-      toast((pair.name || key) + ': the Algo is trading this ladder ' +
-            '(LIVE) — manual orders are off. CLOSE ALL still closes; ' +
-            'turn the Algo off in the title bar to trade by hand.');
-      return;
-    }
+    // BUY/SELL, the B and S keys and the Market Grid - the same way
+    // whether or not this ladder's Algo is LIVE: a manual trade sits
+    // beside the Algo's, and an opposite click never closes the Algo's.
     // A DOLLAR AMOUNT THAT CANNOT BE SIZED IS REFUSED - never sent at
     // the ladder's default instead, which is a different size.
     var sized = armedSize(key, side);
@@ -3496,8 +3492,9 @@
       : (dry ? 'ALGO SIGNALS' : 'ALGO OFF');
     button.className = 'algo-btn ' + (live ? 'live' : (dry ? 'dry' : 'off'));
     button.title = live
-      ? 'The Algo is TRADING this ladder — manual orders here are off; '
-        + 'CLOSE ALL still closes. Click to change.'
+      ? 'The Algo is TRADING this ladder. You can still trade by hand '
+        + 'beside it: your clicks never close the Algo\u2019s trade, and '
+        + 'CLOSE ALL closes both. Click to change.'
       : dry ? 'Signals: the Algo signals and watches your position\u2019s '
           + 'TP and SL; you trade on this ladder, nothing is sent. '
           + 'Click to change.'
@@ -3545,8 +3542,9 @@
       ask('Algo LIVE on ' + key + '?',
           'The Algo will send REAL orders to both accounts on this ladder: '
           + 'MARKET in when the spread stretches past its band, out at the '
-          + 'take-profit or the stop loss. Manual orders on this ladder are '
-          + 'OFF while it runs; CLOSE ALL and the positions list still close.',
+          + 'take-profit or the stop loss. You can still trade by hand '
+          + 'beside it: your clicks never close the Algo\u2019s trade, and the '
+          + 'Algo never manages yours. CLOSE ALL closes both.',
           'Go LIVE', function () {
             setAlgo(key, choice, Object.assign({}, extra, {confirmed: true}));
           });
@@ -4139,15 +4137,15 @@
     }
     node.classList.toggle('mode-market', row.order_type === 'MARKET');
     node.classList.toggle('inactive', state.active !== panelId('ladder', key));
-    // Algo LIVE: the ways IN are off and say why; the ways OUT stay.
+    // Algo LIVE: the ladder still trades by hand, beside it - the click
+    // path is the same as with the Algo off. The strip says what a click
+    // can and cannot close.
     var algoLive = algoTrades(row);
-    node.classList.toggle('algo-live', algoLive);
     var lockNote = node.querySelector('.algo-lock');
-    if (lockNote) { lockNote.hidden = !algoLive; }
-    node.querySelectorAll('.buy-touch, .sell-touch, .keypad button, ' +
-                          '.qty-box').forEach(function (control) {
-      control.disabled = algoLive;
-    });
+    if (lockNote) {
+      lockNote.hidden = !algoLive;
+      lockNote.classList.add('beside');
+    }
     node.querySelector('.title').textContent = row.name || key;
     node.querySelector('.route').textContent =
       (row.account_a || '?') + ' → ' + (row.account_b || '?');
@@ -4387,6 +4385,7 @@
       ? (row.net_position > 0 ? '+' : '') + qty(row.net_position) + ' @ ' +
         fmt(row.avg_entry, 4)
       : 'flat';
+    renderOwners(node, row);
     var pnl = node.querySelector('.pnl');
     pnl.textContent = row.open_pnl === null || row.open_pnl === undefined
       ? DASH : money(row.open_pnl);
@@ -4409,6 +4408,68 @@
     // part whose height depends on the symbols' names.
     queueLayout(key, node, 'floor', true);
     return node;
+  }
+
+  function ownerBooks(row) {
+    /* This ladder's positions split by WHO put them on: {ALGO: {net,
+     * count, entry}, MANUAL: {...}}. Net is signed (buys +), entry the
+     * quantity-weighted average, null when nothing is on. */
+    var books = {};
+    (row.positions || []).forEach(function (p) {
+      var who = p.source === 'ALGO' ? 'ALGO' : 'MANUAL';
+      var b = books[who] || (books[who] = {net: 0, count: 0, qty: 0,
+                                           value: 0, priced: true});
+      var q = Number(p.quantity) || 0;
+      b.net += p.side === 'BUY' ? q : -q;
+      b.count += 1;
+      b.qty += q;
+      if (p.entry_spread === null || p.entry_spread === undefined) {
+        b.priced = false;
+      } else {
+        b.value += q * Number(p.entry_spread);
+      }
+    });
+    Object.keys(books).forEach(function (who) {
+      var b = books[who];
+      b.entry = b.priced && b.qty ? b.value / b.qty : null;
+    });
+    return books;
+  }
+
+  function renderOwners(node, row) {
+    /* WHO HOLDS WHAT on this ladder, in the footer: an ALGO tag and a
+     * MANUAL tag, each with its own net and entry, whenever the Algo
+     * holds a position here or is LIVE beside a manual one. A ladder
+     * with only manual positions and no Algo shows nothing new. */
+    var footer = node.querySelector('.footer');
+    if (!footer) { return; }
+    var box = footer.querySelector('.owners');
+    if (!box) {
+      box = document.createElement('span');
+      box.className = 'owners';
+      var pos = footer.querySelector('.pos');
+      footer.insertBefore(box, pos ? pos.nextSibling : null);
+    }
+    var books = ownerBooks(row);
+    if (!books.ALGO && !(algoTrades(row) && books.MANUAL)) {
+      box.hidden = true;
+      box.innerHTML = '';
+      return;
+    }
+    box.hidden = false;
+    box.innerHTML = ['ALGO', 'MANUAL'].filter(function (who) {
+      return books[who];
+    }).map(function (who) {
+      var b = books[who];
+      return '<span class="owner owner-' + who.toLowerCase() + '" title="' +
+        (who === 'ALGO'
+          ? 'the Algo\u2019s position(s): it manages them; your clicks ' +
+            'never close them - its Flatten, Close @ LMT or CLOSE ALL do'
+          : 'your position(s), by hand: the Algo never manages or closes ' +
+            'them') + '">' + whoTag({source: who}) + ' ' +
+        (isFlat(b.net) ? '0' : (b.net > 0 ? '+' : '') + qty(b.net)) +
+        (b.entry === null ? '' : ' @ ' + fmt(b.entry, 4)) + '</span>';
+    }).join(' ');
   }
 
   function depthText(size, isTouch, mark) {
@@ -5064,7 +5125,7 @@
     mode.textContent = live ? 'LIVE' : 'SIGNALS';
     mode.className = 'aw-mode ' + (live ? 'live' : 'dry');
     mode.title = live
-      ? 'the Algo TRADES this ladder — manual orders on it are off'
+      ? 'the Algo TRADES this ladder — manual trades beside it are yours'
       : 'Signals: the Algo signals, you trade — nothing is sent';
     var market = row.market || {};
     var entryZ = params.entry_z;
@@ -6662,6 +6723,7 @@
 
   function positionsTable() {
     var html = '<table><thead><tr><th>Pair</th><th>Side</th><th>Net</th>' +
+      '<th title="who put it on: the Algo (LIVE) or you, by hand">Who</th>' +
       '<th title="how long the position has been open, from its entry">' +
       'In position</th>' +
       '<th>Avg entry</th><th>Mark</th><th>Open P&amp;L</th>' +
@@ -6679,6 +6741,7 @@
       html += '<td>' + (row.name || key) + '</td>';
       html += '<td>' + position.side + '</td>';
       html += '<td>' + qty(position.quantity) + '</td>';
+      html += '<td class="who-cell">' + whoTag(position) + '</td>';
       html += '<td class="in-position" title="opened ' +
         (position.opened_at ? new Date(position.opened_at * 1000)
           .toLocaleString() : DASH) + '">' + inPosition(position) + '</td>';
@@ -6713,11 +6776,11 @@
         legText(position.leg_b) + '</td>';
       html += '<td><button class="btn close-position">Flatten</button></td>';
       html += '</tr>';
-      html += '<tr class="detail"><td colspan="15">' +
+      html += '<tr class="detail"><td colspan="17">' +
         legDetail(position.leg_a, 'A') + ' &nbsp; ' +
         legDetail(position.leg_b, 'B') + '</td></tr>';
     });
-    if (!any) { html += '<tr><td colspan="15">nothing open</td></tr>'; }
+    if (!any) { html += '<tr><td colspan="17">nothing open</td></tr>'; }
     html += '</tbody></table>';
     html += accountReconciliation();
     return html;

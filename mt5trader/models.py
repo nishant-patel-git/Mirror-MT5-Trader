@@ -282,10 +282,12 @@ class SpreadPosition:
         self.recovered = False
         #: Set once the reconciler has seen both legs at the broker.
         self.confirmed = False
-        #: Who put it on: MANUAL (a click) or ALGO. Every position is
-        #: MANUAL today — nothing trades by itself — but the tag is
-        #: stored from now, so when execution arrives an algo re-adopts
-        #: only what IT opened after a restart, and never a trader's.
+        #: Who put it on: MANUAL (a click) or ALGO (a LIVE Algo's entry).
+        #: Stored with the position and recovered with it, so after a
+        #: restart LIVE re-adopts only what IT opened, never a trader's,
+        #: and a manual trade beside it stays the trader's. A row whose
+        #: owner is not known (no tag, or one that is not ALGO) is never
+        #: the Algo's: it reads MANUAL.
         self.source = MANUAL
         #: The margin ONE spread tied up, read once — the first time this
         #: position is priced after its fill — and kept. TP and SL are a
@@ -470,7 +472,11 @@ class SpreadPosition:
         position.exit_slippage = raw.get('exit_slippage')
         position.click_to_on_ms = raw.get('click_to_on_ms')
         position.naked_ms = raw.get('naked_ms')
-        position.source = raw.get('source') or MANUAL
+        # Only an exact ALGO tag is the Algo's. Anything else - no tag,
+        # an older row, a value nobody wrote - is an owner not known,
+        # and is treated as the trader's: the Algo never manages it.
+        position.source = (ALGO_SOURCE if raw.get('source') == ALGO_SOURCE
+                           else MANUAL)
         position.entry_margin = raw.get('entry_margin')
         position.entry_margin_source = raw.get('entry_margin_source')
         position.entry_atr = raw.get('entry_atr')
