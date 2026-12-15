@@ -580,7 +580,8 @@ class PairConfig:
         #: what was typed is kept; a blank is the default, read through
         #: `algo.clean_params`. Whether the Algo is ON is not here: that
         #: is held by the running engine and is off after every restart.
-        self.algo_params = _clean_algo_params(algo_params)
+        self.algo_params = _pin_ladder_defaults(
+            _clean_algo_params(algo_params))
         #: THIS ladder's trading hours, 'HH:MM' on the BROKER's clock
         #: (see `session.PairSession`). Blank close is the desk-wide
         #: OVERNIGHT_CLOSE; blank open is "any time before the close";
@@ -762,7 +763,14 @@ class PairConfig:
             elif field == 'pair_type':
                 value = pair_type_name(value)
             elif field == 'algo_params':
+                # A save that does not name a pinned setting keeps the
+                # ladder's value of it - a Telegram change to the entry z
+                # must not switch Back to mean on behind it.
                 value = _clean_algo_params(value)
+                for key in LADDER_PINNED_DEFAULTS:
+                    if key not in value and key in self.algo_params:
+                        value[key] = self.algo_params[key]
+                value = _pin_ladder_defaults(value)
             elif field in ('session_open', 'session_close', 'break_start',
                            'break_end'):
                 from .session import clean_hhmm
@@ -873,6 +881,26 @@ class PairConfig:
                 key, ', '.join(unknown),
                 'them' if len(unknown) > 1 else 'it')
         return cls(key, **raw)
+
+
+#: Algo settings whose DEFAULT changed after ladders were already set
+#: up, and the value such a ladder had: a ladder whose saved settings do
+#: not name one keeps it. A NEW ladder is created with the new default
+#: written in (`webapp` - `NEW_LADDER_ALGO_PARAMS`). An upgrade never
+#: changes the exits of a ladder somebody already set up, LIVE or not.
+#: - reversion_on (Back to mean): OFF before, ON for a new ladder.
+LADDER_PINNED_DEFAULTS = {'reversion_on': False}
+
+#: What a NEW ladder is created with, beyond the built-in defaults.
+NEW_LADDER_ALGO_PARAMS = {'reversion_on': True}
+
+
+def _pin_ladder_defaults(params):
+    """`params` with every LADDER_PINNED_DEFAULTS key it does not name
+    set to the value a ladder had before that default changed."""
+    for key, value in LADDER_PINNED_DEFAULTS.items():
+        params.setdefault(key, value)
+    return params
 
 
 def _clean_algo_params(raw):

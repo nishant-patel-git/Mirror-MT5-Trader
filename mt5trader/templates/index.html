@@ -667,7 +667,7 @@
             <span>Z-stop at</span>
             <input type="checkbox" class="ls-az-stop-on">
             <input class="ls-az-stop" type="number" min="0" step="0.1"></label>
-          <label class="lsf check-row" title="Also signal EXIT when z crosses back through 0 while the position is at or above break-even after costs.">
+          <label class="lsf check-row" title="Also signal EXIT when z crosses back through 0 while the position is at or above break-even after costs. ON for a new ladder; a ladder set up before it was the default keeps the OFF it had.">
             <span>Back to mean</span>
             <input type="checkbox" class="ls-az-revert-on"></label>
           <label class="lsf" title="One Algo trade, in spreads: 1 = this ladder&#8217;s Leg A lots / Leg B lots. Its own number — the keypad does not change it.">
@@ -677,6 +677,26 @@
             <span>Algo margin $</span>
             <input class="ls-az-margin" type="number" min="0" step="100"
                    placeholder="0 = off"></label>
+          <label class="lsf check-row" title="ADD one more trade on the same side while the Algo&#8217;s trade is on (off by default): taken on the normal entry signal (with re-entry: armed at the entry z, entered coming back inside the band) - never into the spike itself - with every entry gate, only once the spread has GONE this many sigma past the entry, and only at a price no worse than that entry. MARKET both legs, as the trade. In LIVE the trade and its add are ONE averaged position: one break-even, target and stop, and they come off together, each fill by its own tickets.">
+            <span>Add at &sigma; past</span>
+            <input type="checkbox" class="ls-az-add-on">
+            <input class="ls-az-add-sigma" type="number" min="0.1" step="0.1"></label>
+          <label class="lsf" title="The most adds to one trade. 1: never more than two Algo positions on the ladder. The ladder&#8217;s Max positions holds an add too.">
+            <span>Most adds</span>
+            <input class="ls-az-max-adds" type="number" min="0" step="1"></label>
+          <label class="lsf" title="How big an ADD is. Same as trade: whatever sizes the Algo trade (Algo qty, or Algo margin $). Qty: the Add qty below. Total margin: the margin one add may tie up, both legs, as the MT5 terminals price it - worked out into spreads on every poll, rounded down; the add waits while MT5 has not priced it.">
+            <span>Add size by</span>
+            <select class="ls-az-add-size-by">
+              <option value="SAME">Same as trade</option>
+              <option value="QTY">Qty</option>
+              <option value="MARGIN">Total margin $</option>
+            </select></label>
+          <label class="lsf" title="With Add size by = Qty: one add, in spreads.">
+            <span>Add qty</span>
+            <input class="ls-az-add-qty" type="number" min="0" step="0.01"></label>
+          <label class="lsf" title="With Add size by = Total margin: the margin ONE add may tie up, both legs together, as MT5 prices it.">
+            <span>Add margin $</span>
+            <input class="ls-az-add-margin" type="number" min="0" step="100"></label>
           <label class="lsf" title="Entries stop for the rest of the day after this many Algo trades. 0 = no limit.">
             <span>Max trades/day</span>
             <input class="ls-az-maxtrades" type="number" min="0" step="1"></label>

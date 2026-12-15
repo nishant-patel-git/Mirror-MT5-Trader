@@ -102,6 +102,12 @@ def run(rows, params, width, cost_in, levels, offset_sec=None,
                                           ('corr_on', CORR_CAVEAT))
                if p[key]]
     p['calm_on'] = p['coint_on'] = p['corr_on'] = False
+    # The ADD is not replayed: the replay follows one trade at a time,
+    # priced on its own fill, and the live add is averaged with its
+    # trade. Said, not silent.
+    if p['add_on']:
+        skipped.append(ADD_CAVEAT)
+    p = algo_module.without_adds(p)
     # VOL levels come priced in `levels['by_side']` from TODAY's daily
     # sigma (the coordinator prices them), and are said to.
     if any('VOL' in (s['stop_mode'], s['target_mode'])
@@ -232,6 +238,10 @@ def run(rows, params, width, cost_in, levels, offset_sec=None,
             'summary': summarise(trades, rows, tf),
             'caveats': CAVEATS + skipped}
 
+
+ADD_CAVEAT = ('the add is not replayed: one trade at a time, each '
+              'priced on its own fill - the live Algo\'s add, averaged '
+              'with its trade, is not in these numbers')
 
 CALM_CAVEAT = ('the calm filter is not replayed: it reads the two legs\' '
                'prices, and the replay has only the spread - entries it '

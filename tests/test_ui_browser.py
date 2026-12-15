@@ -7653,3 +7653,118 @@ def test_last_signal_blocked_and_last_order_carry_the_spread(page):
     text = _algo_window_text(page, {}, '.aw-filters', block=block,
                              ready='Last order')
     assert '@' not in text, text
+
+
+# -- the Algo's ADD -------------------------------------------------------------------
+
+def test_the_algo_box_shows_an_add_and_where_the_next_would_go(page):
+    """Holding one short: the line says where an add would go on. With
+    the add on: both sizes in the tile, the average, and the add's fill
+    under the trade - its levels the shared ones."""
+    open_ladder(page)
+    publisher = page.paths['publisher']
+    publisher.algo = 'ALGO'
+
+    def pos(pid, entry, net, averaged=None):
+        row = {'position_id': pid, 'side': 'SELL', 'entry_spread': entry,
+               'closing_spread': 59.02, 'quantity': 1.0, 'tp': 58.95,
+               'sl': 59.30, 'break_even': 59.02, 'net_pnl': net,
+               'tp_money': 0.7, 'sl_money': -2.8, 'exit': None}
+        if averaged:
+            row['averaged'] = averaged
+        return row
+    publisher.algo_block = _algo_block(
+        mode='LIVE', state='IN_POSITION', signal=None,
+        positions=[pos('P1', 59.0, -1.0)],
+        add={'side': 'SELL', 'beyond': 59.08, 'count': 0,
+             'extreme': 59.05, 'reached': False})
+    try:
+        publisher.publish()
+        page.wait_for_function(
+            "() => (document.querySelector('.window.algowin .aw-signal')"
+            " || {textContent: ''}).textContent.includes('on re-entry')",
+            timeout=WAIT)
+        text = page.text_content('.window.algowin .aw-signal')
+        assert 'add once past ≥ 59.08 (furthest 59.05), then on ' \
+            're-entry' in text, text
+        whole = {'entry': 59.045, 'quantity': 2.0, 'fills': 2,
+                 'tp_money': 1.9, 'sl_money': -5.1, 'net_pnl': 1.5,
+                 'break_even': 59.02, 'position_ids': ['P1', 'P2']}
+        publisher.algo_block = _algo_block(
+            mode='LIVE', state='IN_POSITION', signal=None,
+            positions=[pos('P1', 59.0, -1.0, whole),
+                       pos('P2', 59.09, 2.5, whole)],
+            add={'why': '1 add(s) on - the most', 'count': 1})
+        publisher.publish()
+        page.wait_for_function(
+            "() => document.querySelector('.window.algowin .aw-signal')"
+            ".textContent.includes('Add 1')", timeout=WAIT)
+        text = page.text_content('.window.algowin .aw-signal')
+        assert 'SHORT 1.00 + 1.00' in text and '(+1 add)' in text, text
+        assert 'in @ 59.09' in text and 'shares the levels above' in text
+        assert '2.00 spread(s) in 2 fills' in text
+        # The target is worth what the WHOLE makes there.
+        assert '+$1.90' in text, text
+        if os.environ.get('ADD_SHOT'):
+            page.locator('.window.algowin').screenshot(
+                path=os.environ['ADD_SHOT'])
+        assert page.errors == []
+    finally:
+        publisher.algo = 'NONE'
+        publisher.algo_block = None
+        publisher.publish()
+
+
+def test_the_add_says_the_size_it_would_go_on_at(page):
+    words = page.evaluate("""() => { const f = window.MT5Trader.addSizeWords;
+        return [f({algo_qty: 17.25}), f({add_size_by: 'QTY', add_qty: 5}),
+                f({add_size_by: 'MARGIN', add_qty: 0, algo_qty: 3}), f({})];
+    }""")
+    assert words == ['17.25 ', '5.00 ', '(size not set) ', '']
+
+
+def test_the_algo_levels_say_where_the_mean_exit_is(page):
+    """Back to mean on: the mean is a fourth level beside BE / TP / SL,
+    and says which exit it is for this position. The control: off, and
+    nothing is said."""
+    words = page.evaluate("""() => {
+        const f = window.MT5Trader.meanExitWords, on = {reversion_on: true};
+        const long = {side: 'BUY', break_even: -21.3, tp: -17.7};
+        return [f(long, -18.1, on, 1), f(long, -22.0, on, 1),
+                f(long, -17.0, on, 1), f(long, -18.1, {}, 1),
+                f({side: 'SELL', break_even: -15.0, tp: -19.0}, -18.0, on, 1)];
+    }""")
+    assert 'Mean -18.1' in words[0] and 'exits here first' in words[0]
+    assert 'not past BE' in words[1]
+    assert 'past TP' in words[2]
+    assert words[3] == ''
+    assert 'exits here first' in words[4]
+
+
+def test_the_add_settings_are_on_the_ladder_and_are_saved(page):
+    """Add at sigma past, Most adds and the add's own size are on the
+    ladder's Algo settings, and a save sends them."""
+    open_ladder(page)
+    page.click('.ladder .ladder-cog')
+    page.wait_for_selector('.ladder .ladder-settings .ls-az-add-on',
+                           timeout=WAIT)
+    page.locator('.ladder .ladder-settings .ls-az-add-on') \
+        .scroll_into_view_if_needed()
+    if os.environ.get('ADD_FORM_SHOT'):
+        page.locator('.ladder .ladder-settings').screenshot(
+            path=os.environ['ADD_FORM_SHOT'])
+    page.evaluate(SPY_ON_PAIR_SAVE)
+    page.check('.ladder .ladder-settings .ls-az-add-on')
+    page.fill('.ladder .ladder-settings .ls-az-add-sigma', '1.5')
+    page.fill('.ladder .ladder-settings .ls-az-max-adds', '1')
+    page.select_option('.ladder .ladder-settings .ls-az-add-size-by', 'QTY')
+    page.fill('.ladder .ladder-settings .ls-az-add-qty', '0.5')
+    page.click('.ladder .ladder-settings .ls-save')
+    page.wait_for_function("() => window.__sent !== null", timeout=WAIT)
+    params = page.evaluate('() => window.__sent')['algo_params']
+    page.evaluate('() => { window.fetch = window.__realFetch; }')
+    assert params['add_on'] is True and params['add_sigma'] == 1.5
+    assert params['max_adds'] == 1 and params['add_size_by'] == 'QTY'
+    assert params['add_qty'] == 0.5
+    page.evaluate("() => document.getElementById('toasts').innerHTML = ''")
+    page.wait_for_selector('.ladder .grid tbody tr')

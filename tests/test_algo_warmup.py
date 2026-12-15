@@ -315,6 +315,8 @@ def test_an_old_warmup_table_gains_the_armed_column(tmp_path):
     store = Store(path)
     assert store.warmup_state('K') == {'live_sec': 120.0, 'at': 5.0,
                                        'armed': {'SELL': False,
-                                                 'BUY': False}}
+                                                 'BUY': False},
+                                       'extreme': {'SELL': None,
+                                                   'BUY': None}}
     store.save_warmup('K', 130.0, 6.0, {'SELL': False, 'BUY': True})
     assert store.warmup_state('K')['armed'] == {'SELL': False, 'BUY': True}
