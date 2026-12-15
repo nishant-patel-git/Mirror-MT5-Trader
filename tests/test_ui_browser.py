@@ -661,7 +661,11 @@ def test_a_desk_that_wants_the_extra_gesture_can_have_it(page):
     """The control: CONFIRM_MARKET_CLICKS turns the one click back into
     a confirmed one — through OUR modal, never a native dialog."""
     page.paths['publisher'].confirm = True
-    page.wait_for_timeout(400)
+    # Until the screen HAS it: one poll at a time, at most every 300 ms
+    # and longer behind a slow redraw, so a fixed wait is a race.
+    page.wait_for_function(
+        "() => window.MT5Trader.state.snapshot.confirm_market_clicks === true",
+        timeout=WAIT)
 
     before = command_count(page)
     page.locator('.ladder .grid tbody tr td.bid').nth(6).click()
@@ -6279,11 +6283,15 @@ def test_the_signal_journal_reads_like_the_trade_journal(page):
     assert page.errors == []
 
 
-def write_chart_history(page, key, tf, count=150):
-    """What the engine writes when the chart asks for MT5's candles."""
+def write_chart_history(page, key, tf, count=150, age_sec=0.0,
+                        volume=False, volume_note=None):
+    """What the engine writes when the chart asks for MT5's candles.
+    `age_sec`: how long ago it was read - its candles end then.
+    `volume`: the candles carry both legs' tick volume per finer bar."""
     from mt5trader import chart
     seconds = tf * 60
-    end = time.time() - time.time() % seconds
+    now = time.time() - age_sec
+    end = now - now % seconds
     candles, x = [], 59.1
     for i in range(count):
         t = end - seconds * (count - 1 - i)
@@ -6291,6 +6299,11 @@ def write_chart_history(page, key, tf, count=150):
         x += 0.02 * math.sin(i / 6.0) + (0.6 if i == count - 3 else 0)
         candles.append({'t': t, 'o': o, 'h': max(o, x) + 0.01,
                         'l': min(o, x) - 0.01, 'c': x})
+        if volume:
+            # Busiest near 59.10: the point of control sits there.
+            weight = round(1000.0 / (1.0 + 400.0 * (x - 59.1) ** 2), 2)
+            candles[-1]['f'] = [[o, weight], [x, weight]]
+            candles[-1]['v'] = 2 * weight
     path = chart.history_path(page.paths['status'])
     try:
         body = json.load(open(path, encoding='utf-8'))
@@ -6299,7 +6312,8 @@ def write_chart_history(page, key, tf, count=150):
     body[f'{key}#{tf}'] = {
         'ok': True, 'pair': key, 'timeframe_min': tf, 'length': 20,
         'entry_z': 2.5, 'stop_z': None, 'algo_timeframe_min': 15,
-        'anchor': 0.0, 'at': time.time(), 'candles': candles}
+        'anchor': 0.0, 'at': now, 'volume_measure': 'tick',
+        'volume_note': volume_note, 'candles': candles}
     with open(path, 'w', encoding='utf-8') as f:
         json.dump(body, f)
 
@@ -6324,14 +6338,14 @@ def test_the_chart_opens_and_closes_from_the_ladder(page):
         .get_attribute('class')
     # The spread: candles, the band's middle, +-1 and +-2 sigma, and the
     # entry either side.
-    assert win.locator('.cw-spread .cw-candle').count() == 100
+    assert win.locator('.cw-spread .cw-candle').count() == 60
     assert win.locator('.cw-spread .cw-mean').count() == 1
     # The +-1 and +-2 sigma lines are not drawn: the entry and the mean
     # are the levels a trade is read against.
     assert win.locator('.cw-spread .cw-band').count() == 0
     assert win.locator('.cw-spread .cw-band-entry').count() == 2
     # z against each candle's own band, with the same levels across.
-    assert win.locator('.cw-z .cw-candle').count() == 100
+    assert win.locator('.cw-z .cw-candle').count() == 60
     assert win.locator('.cw-z .cw-sd').count() == 0
     assert win.locator('.cw-z .cw-entry-up').count() == 1
     assert win.locator('.cw-z .cw-entry-down').count() == 1
@@ -7768,3 +7782,331 @@ def test_the_add_settings_are_on_the_ladder_and_are_saved(page):
     assert params['add_qty'] == 0.5
     page.evaluate("() => document.getElementById('toasts').innerHTML = ''")
     page.wait_for_selector('.ladder .grid tbody tr')
+
+
+# -- the chart, from Stat_Arb_W3: zoom, scale, a tag beside the newest
+# -- candle, an out-of-date history said, and the volume profile --------
+
+
+CHART_KEY = 'XAUUSD_|GC1226'
+
+
+def open_fresh_chart(page, key=CHART_KEY):
+    """The chart window, on 15m at the normal zoom, reading the history
+    file again - an earlier test's may still be held in memory."""
+    open_ladder(page)
+    page.evaluate("""(key) => { const t = window.MT5Trader;
+        if (document.activeElement) { document.activeElement.blur(); }
+        t.closePanel('chart:' + key);
+        t.state.chartHist = {}; t.state.chartHistFetch = {};
+        t.state.chartHistNote = {}; t.state.chartView = {};
+        t.state.chartTf[key] = 15;
+        t.openPanel('chart:' + key); }""", key)
+    page.wait_for_selector('.window.chartwin .cw-spread svg', timeout=WAIT)
+    return page.locator('.window.chartwin')
+
+
+def close_chart(page, key=CHART_KEY):
+    page.evaluate("""(key) => { const t = window.MT5Trader;
+        t.closePanel('chart:' + key); t.state.chartView = {};
+        t.state.chartVp = true; }""", key)
+
+
+def chart_size_text(page):
+    return page.locator('.window.chartwin .cw-size').text_content()
+
+
+def test_the_chart_zooms_scrolls_back_and_comes_back_to_now(page):
+    """The wheel and +/- zoom (10 candles to all of them), a drag
+    scrolls back in time, a double-click or the round arrow comes back
+    to now. Both charts always show the same candles. Display only."""
+    write_chart_history(page, CHART_KEY, 15)
+    page.errors.clear()
+    try:
+        win = open_fresh_chart(page)
+        spread = win.locator('.cw-spread .cw-candle')
+        zs = win.locator('.cw-z .cw-candle')
+        assert spread.count() == 60 and '60 shown' in chart_size_text(page)
+        win.locator('.cw-zoom-in').click()
+        page.wait_for_function(
+            "() => document.querySelectorAll("
+            "'.window.chartwin .cw-spread .cw-candle').length === 48",
+            timeout=WAIT)
+        assert zs.count() == 48                    # the same candles
+        # The wheel zooms out.
+        box = win.locator('.cw-spread').bounding_box()
+        page.mouse.move(box['x'] + box['width'] / 2,
+                        box['y'] + box['height'] / 2)
+        page.mouse.wheel(0, 120)
+        page.wait_for_function(
+            "() => document.querySelectorAll("
+            "'.window.chartwin .cw-spread .cw-candle').length === 60",
+            timeout=WAIT)
+        newest = page.evaluate(
+            "() => document.querySelector('.chartwin')._drawn.shown"
+            ".slice(-1)[0].t")
+        # A drag to the right scrolls back in time.
+        page.mouse.down()
+        page.mouse.move(box['x'] + box['width'] * 0.9,
+                        box['y'] + box['height'] / 2, steps=5)
+        page.mouse.up()
+        page.wait_for_function(
+            "() => /back from now/.test(document.querySelector("
+            "'.window.chartwin .cw-size').textContent)", timeout=WAIT)
+        back = page.evaluate(
+            "() => document.querySelector('.chartwin')._drawn.shown"
+            ".slice(-1)[0].t")
+        assert back < newest
+        # Control: a double-click comes back to now.
+        win.locator('.cw-spread').dblclick()
+        page.wait_for_function(
+            "() => !/back from now/.test(document.querySelector("
+            "'.window.chartwin .cw-size').textContent)", timeout=WAIT)
+        assert page.evaluate(
+            "() => document.querySelector('.chartwin')._drawn.shown"
+            ".slice(-1)[0].t") == newest
+        # Never in past 10 candles.
+        for _ in range(12):
+            win.locator('.cw-zoom-in').click()
+        page.wait_for_function(
+            "() => document.querySelectorAll("
+            "'.window.chartwin .cw-spread .cw-candle').length === 10",
+            timeout=WAIT)
+        win.locator('.cw-zoom-reset').click()
+        page.wait_for_function(
+            "() => document.querySelectorAll("
+            "'.window.chartwin .cw-spread .cw-candle').length === 60",
+            timeout=WAIT)
+        assert page.errors == []
+    finally:
+        page.mouse.up()
+        close_chart(page)
+
+
+def test_the_spread_axis_reads_round_numbers(page):
+    """1, 2, 2.5 or 5 times a power of ten on the spread's axis - not
+    even slices of the range (146.1903, 67.4153...)."""
+    write_chart_history(page, CHART_KEY, 15)
+    page.errors.clear()
+    try:
+        open_fresh_chart(page)
+        labels = page.evaluate("""() => Array.from(document.querySelectorAll(
+            '.window.chartwin .cw-spread svg text[text-anchor="end"]'))
+            .filter(t => t.getAttribute('x') === '48')
+            .map(t => t.textContent)""")
+        assert len(labels) >= 2, labels
+        values = [float(v) for v in labels]
+        steps = {round(b - a, 6) for a, b in zip(values, values[1:])}
+        assert len(steps) == 1, labels                 # evenly spaced
+        step = abs(steps.pop())
+        mag = 10 ** math.floor(math.log10(step))
+        assert round(step / mag, 6) in (1, 2, 2.5, 5, 10), labels
+        assert all(abs(v / step - round(v / step)) < 1e-6 for v in values)
+        assert page.errors == []
+    finally:
+        close_chart(page)
+
+
+def test_the_price_tag_sits_beside_the_newest_candle_not_on_it(page):
+    """The 'now' tag at the right-hand end covered the newest candle and
+    its wick. It sits in a margin of its own, on both charts, past the
+    last candle."""
+    write_chart_history(page, CHART_KEY, 15)
+    page.errors.clear()
+    try:
+        open_fresh_chart(page)
+        page.wait_for_selector('.window.chartwin .cw-spread .cw-now-tag',
+                               timeout=WAIT)
+        for plot in ('.cw-z', '.cw-spread'):
+            edges = page.evaluate("""(sel) => {
+                const box = document.querySelector('.window.chartwin ' + sel);
+                const candles = box.querySelectorAll('.cw-candle rect');
+                const last = candles[candles.length - 1]
+                    .getBoundingClientRect();
+                const tag = box.querySelector('.cw-now-tag')
+                    .getBoundingClientRect();
+                return [last.right, tag.left];
+            }""", plot)
+            assert edges[1] >= edges[0], (plot, edges)
+        assert page.errors == []
+    finally:
+        close_chart(page)
+
+
+def test_a_chart_on_an_out_of_date_history_says_so_and_why(page):
+    """A history fifteen hours old, its candles stopping mid-afternoon
+    and the live ones alone at the right: the window says how far MT5's
+    candles go, in red, and why the refresh has not come."""
+    write_chart_history(page, CHART_KEY, 15, age_sec=15 * 3600)
+    page.errors.clear()
+    try:
+        open_fresh_chart(page)
+        size = page.locator('.window.chartwin .cw-size')
+        try:
+            page.wait_for_function(
+                "() => /MT5 history only to .+ - /.test(document"
+                ".querySelector('.window.chartwin .cw-size').textContent)",
+                timeout=WAIT)
+        except Exception:
+            raise AssertionError(size.text_content())
+        assert 'cw-stale' in size.get_attribute('class')
+        # Control: a fresh one clears it.
+        write_chart_history(page, CHART_KEY, 15)
+        page.locator('.window.chartwin .cw-tfs button[data-tf="15"]').click()
+        try:
+            page.wait_for_function(
+                "() => !document.querySelector('.window.chartwin .cw-size')"
+                ".classList.contains('cw-stale')", timeout=WAIT)
+        except Exception:
+            raise AssertionError('still: ' + size.text_content())
+        assert page.errors == []
+    finally:
+        write_chart_history(page, CHART_KEY, 15)
+        close_chart(page)
+
+
+def test_the_volume_profile_puts_volume_in_its_price_band(page):
+    """[price, volume] of each finer bar, binned into even price bands
+    over the candles shown; nothing at all when no candle has volume."""
+    vp = page.evaluate("""() => window.MT5Trader.volumeProfile(
+        [{f: [[-20.1, 100], [-19.6, 50]]}, {f: [[-20.05, 300]]}, null],
+        -21, -19, 4)""")
+    assert [round(r['v']) for r in vp] == [0, 400, 50, 0]
+    assert page.evaluate(
+        "() => window.MT5Trader.volumeProfile([{c: 1}], 0, 1, 4)") == []
+
+
+def test_the_spread_chart_draws_a_tick_volume_profile_and_turns_it_off(
+        page):
+    """Both legs' MT5 tick volume at each spread price, over the candles
+    shown: bars from the right edge, the fullest (POC) marked, its price a
+    solid tag on the price axis, and what it measures said on the chart -
+    and a VP button that takes it away."""
+    write_chart_history(page, CHART_KEY, 15, volume=True)
+    page.errors.clear()
+    try:
+        page.evaluate("() => { window.MT5Trader.state.chartVp = true; }")
+        win = open_fresh_chart(page)
+        page.wait_for_selector('.window.chartwin .cw-spread .cw-vp',
+                               timeout=WAIT)
+        assert win.locator('.cw-spread .cw-vp-bar').count() >= 3
+        assert win.locator('.cw-spread .cw-vp-bar.poc').count() == 1
+        profile = win.locator('.cw-spread .cw-vp').text_content()
+        assert 'POC 59.1' in profile
+        assert 'tick volume' in profile                 # labelled for what it is
+        assert win.locator('.cw-z .cw-vp').count() == 0  # spread chart only
+        assert win.locator('.cw-spread .cw-vp-none').count() == 0
+        # The POC's tag sits on the price axis, left of the plot.
+        tag = win.locator('.cw-spread .cw-vp-tag').bounding_box()
+        plot = win.locator('.cw-spread').bounding_box()
+        assert tag['x'] < plot['x'] + 52
+        assert 'tick volume' in win.locator('.cw-note').text_content().lower()
+        assert 'on' in win.locator('.cw-vp-toggle').get_attribute('class')
+        win.locator('.cw-vp-toggle').click()
+        page.wait_for_function(
+            "() => !document.querySelector("
+            "'.window.chartwin .cw-spread .cw-vp')", timeout=WAIT)
+        assert 'on' not in win.locator('.cw-vp-toggle') \
+            .get_attribute('class').split()
+        # Control: on again, it is back.
+        win.locator('.cw-vp-toggle').click()
+        page.wait_for_selector('.window.chartwin .cw-spread .cw-vp',
+                               timeout=WAIT)
+        assert page.errors == []
+    finally:
+        write_chart_history(page, CHART_KEY, 15)
+        close_chart(page)
+        page.evaluate(
+            "() => { try { localStorage.removeItem('mt5trader.chartVp'); }"
+            " catch (e) {} }")
+
+
+def test_no_volume_is_no_profile_and_the_chart_says_why(page):
+    """Unmeasured is not zero: bars without tick volume draw NO profile -
+    never one made up from something else - and the chart says why, in
+    the engine's words."""
+    write_chart_history(page, CHART_KEY, 15, volume_note=(
+        "leg A (XAUUSD_)'s MT5 bars carry no tick volume"))
+    page.errors.clear()
+    try:
+        page.evaluate("() => { window.MT5Trader.state.chartVp = true; }")
+        win = open_fresh_chart(page)
+        page.wait_for_selector('.window.chartwin .cw-spread .cw-vp-none',
+                               timeout=WAIT)
+        assert win.locator('.cw-spread .cw-vp').count() == 0
+        why = win.locator('.cw-spread .cw-vp-none').text_content()
+        assert 'No volume profile' in why and 'XAUUSD_' in why
+        assert page.errors == []
+    finally:
+        write_chart_history(page, CHART_KEY, 15)
+        close_chart(page)
+
+
+def test_a_small_chart_window_draws_small_charts(page):
+    """A chart window dragged small draws small charts, rather than
+    full-size ones cropped by its frame, and the axes show fewer labels."""
+    write_chart_history(page, CHART_KEY, 15)
+    page.errors.clear()
+    try:
+        win = open_fresh_chart(page)
+        page.evaluate("""() => { const w = document.querySelector(
+            '.window.chartwin');
+            w.style.width = '300px'; w.style.height = '330px';
+            w.dataset.drawn = '';
+            window.MT5Trader.render(); }""")
+        page.wait_for_timeout(300)
+        page.evaluate("() => { const w = document.querySelector("
+                      "'.window.chartwin'); w.dataset.drawn = '';"
+                      " window.MT5Trader.render(); }")
+        page.wait_for_timeout(200)
+        for plot in ('.cw-z', '.cw-spread'):
+            sizes = page.evaluate("""(sel) => {
+                const box = document.querySelector('.window.chartwin ' + sel);
+                const svg = box.querySelector('svg');
+                return [box.clientWidth, box.clientHeight,
+                        +svg.getAttribute('width'),
+                        +svg.getAttribute('height')];
+            }""", plot)
+            assert sizes[2] <= max(sizes[0], 120), (plot, sizes)
+            assert sizes[3] <= max(sizes[1], 50), (plot, sizes)
+        # The note is one line, all of it on hover.
+        note = win.locator('.cw-note')
+        assert note.get_attribute('title') == note.text_content()
+        assert page.errors == []
+    finally:
+        page.evaluate("""() => { const w = document.querySelector(
+            '.window.chartwin');
+            if (w) { w.style.width = ''; w.style.height = ''; } }""")
+        close_chart(page)
+
+
+def test_a_taskbar_tab_cuts_a_long_name_and_keeps_all_of_it_on_hover(page):
+    open_ladder(page)
+    tab = page.locator('#tabs .tab').first
+    label = tab.locator('.tab-label')
+    assert label.count() == 1
+    assert tab.get_attribute('title') == label.text_content()
+    assert page.evaluate(
+        "() => getComputedStyle(document.querySelector("
+        "'#tabs .tab .tab-label')).textOverflow") == 'ellipsis'
+
+
+def test_scrolled_back_the_now_readout_is_still_now(page):
+    """Scrolled back in time, the bar's 'now' is still the latest candle,
+    not the last one on the screen."""
+    write_chart_history(page, CHART_KEY, 15)
+    page.errors.clear()
+    try:
+        win = open_fresh_chart(page)
+        before = win.locator('.cw-now').text_content()
+        page.evaluate("""(key) => { const t = window.MT5Trader;
+            t.state.chartView[key].back = 30;
+            document.querySelector('.window.chartwin').dataset.drawn = '';
+            t.render(); }""", CHART_KEY)
+        page.wait_for_function(
+            "() => /30 back from now/.test(document.querySelector("
+            "'.window.chartwin .cw-size').textContent)", timeout=WAIT)
+        assert win.locator('.cw-now').text_content() == before
+        assert page.errors == []
+    finally:
+        close_chart(page)

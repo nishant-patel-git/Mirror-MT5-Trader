@@ -480,6 +480,17 @@ suite). `deploy/bootstrap.ps1` prepares a fresh Windows box and puts
 that shortcut on the desktop; `deploy/RUNBOOK.md` is the page to hand
 to whoever runs it day to day.
 
+**Auto restart.** If the launcher itself falls over while the desk is
+up, `start.py` stops its children cleanly (the coordinator sweeps its
+pendings and writes the book through) and exits 75; START-TRADING
+starts it again on that code only, after 15 seconds - a Ctrl+C or a
+second copy refused on the port never loops. Double-click
+**AUTO-RESTART-ON** once to have Windows run START-TRADING at every
+sign-in (a file in your own Startup folder: no admin rights, the
+connection check and the safety tests still run first);
+**AUTO-RESTART-OFF** removes it. Either way the desk comes back with
+**every ladder's LIVE off**, as after any restart.
+
 ## Running it (the pieces)
 
 The terminals and the leg runners live on the Windows box; everything

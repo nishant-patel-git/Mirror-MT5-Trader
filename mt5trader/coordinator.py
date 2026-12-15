@@ -246,10 +246,20 @@ class Coordinator:
         position look like an orphan. Sixty seconds later the reconciler
         would close them — the machinery working correctly on a book
         that lied to it.
+
+        Once per engine: `run()` calls it, and so may whoever built the
+        engine first (the end-to-end harness does). A second pass would
+        recover the book on top of itself and overwrite the report that
+        was already read.
         """
+        if getattr(self, '_has_started', False):
+            return self._started
+        self._started_clock = self.clock()
         swept = self.sweep_pendings('startup')
         self.resolve_symbols()
         self.recover()
+        self._started = swept
+        self._has_started = True
         return swept
 
     def recover(self):
@@ -715,11 +725,16 @@ class Coordinator:
             if hasattr(self.jumps, 'forget'):
                 self.jumps.forget(pair_key)
         alive = [name for name, tick in got.items() if tick]
+
+        def price(value):
+            # 106.3482, not 106.34819999999999: no float noise in a
+            # message a person reads.
+            return value if value is None else float(f'{value:.10g}')
         return {'ok': bool(alive),
                 'reason': ('re-subscribed ' +
                            ', '.join(f"leg {name} "
-                                     f"{(got[name] or {}).get('bid')}"
-                                     f"/{(got[name] or {}).get('ask')}"
+                                     f"{price((got[name] or {}).get('bid'))}"
+                                     f"/{price((got[name] or {}).get('ask'))}"
                                      for name in ('A', 'B') if got.get(name))
                            if alive else
                            'neither leg answered — check the terminals'),
@@ -2233,14 +2248,25 @@ class Coordinator:
     #: candle's high and low are the spread's own: (sub-bar minutes,
     #: sub-bars per candle).
     CHART_FRAMES = {15: (1, 15), 60: (5, 12), 240: (15, 16)}
-    #: Candles drawn, and kept for the bands to warm up on before them.
-    CHART_CANDLES = 120
+    #: Candles of history read for a chart: enough to zoom out to a few
+    #: days on 15-minute candles. The bands warm up on more before them.
+    CHART_CANDLES = 400
     #: How long one ladder's candle history is reused. The newest candle
     #: moves on the screen meanwhile, from the live 10-second candles;
     #: this keeps thousands of bars off the trading connection.
     CHART_HISTORY_SEC = 300.0
 
     def chart_history(self, pair_key, timeframe_min=15):
+        """`_read_chart_history`, with every refusal written to the log:
+        the screen keeps drawing the last history it has, so a refresh
+        that fails is otherwise seen only as a chart that stops moving."""
+        answer = self._read_chart_history(pair_key, timeframe_min)
+        if not answer.get('ok'):
+            logging.warning('chart %s %sm: no fresh history - %s', pair_key,
+                            timeframe_min, answer.get('reason'))
+        return answer
+
+    def _read_chart_history(self, pair_key, timeframe_min=15):
         """One ladder's spread as CANDLES of `timeframe_min` (15, 60 or
         240), from MT5's own bars for both legs - full the moment the
         engine starts, and days long. Reads only; sends nothing.
@@ -2297,24 +2323,70 @@ class Coordinator:
             bands.round_offset(offset_b), anchor=anchor)
         if not candles:
             return {'ok': False, 'reason': 'the two legs share no bars'}
+        # The volume profile's measure, and - where there is none - why:
+        # MT5's TICK volume of both legs (price changes counted, not
+        # contracts or money). A leg whose bars carry none gives no
+        # profile at all, said in words; never a made-up one.
+        def has_ticks(bars):
+            return any((bar.get('tick_volume') or 0) > 0 for bar in bars)
+        missing = [f'leg {name} ({symbol})' for name, symbol, bars in
+                   (('A', pair.symbol_a, bars_a), ('B', pair.symbol_b, bars_b))
+                   if not has_ticks(bars)]
+        volume_note = None
+        if missing:
+            volume_note = (' and '.join(missing) + "'s MT5 bars carry no "
+                           'tick volume')
+        elif not any(c.get('f') for c in candles):
+            volume_note = "the two legs' bars with tick volume never meet"
+
+        def tidy(key, value):
+            if key == 't':
+                return value
+            if key == 'f':
+                return [[round(p, 6), round(q, 2)] for p, q in value]
+            return round(value, 2 if key == 'v' else 6)
         answer = {
             'ok': True, 'pair': pair_key, 'timeframe_min': timeframe_min,
             'length': params['length'], 'entry_z': params['entry_z'],
             'stop_z': params['stop_z'] if params['stop_z_on'] else None,
             'algo_timeframe_min': params['timeframe_min'],
             'anchor': anchor, 'at': now,
-            'candles': [{k: (round(v, 6) if k != 't' else v)
-                         for k, v in c.items()} for c in candles]}
+            'volume_measure': 'tick', 'volume_note': volume_note,
+            'candles': [{k: tidy(k, v) for k, v in c.items()}
+                        for c in candles]}
         cache[(pair_key, timeframe_min)] = (now, answer)
         # Written to a file of its own, not returned through the command
         # results: those are rewritten on every click's answer, and a
         # history in them would make every click's answer heavier.
         from .chart import history_path
-        tmp = history_path(self.status_path) + '.tmp'
-        with open(tmp, 'w', encoding='utf-8') as f:
-            json.dump({f'{key}#{tf}': body
-                       for (key, tf), (_, body) in cache.items()}, f)
-        atomicfile.replace(tmp, history_path(self.status_path))
+        # One writer at a time, each with its OWN tmp file. Two chart
+        # windows asking at once used to share one tmp name: the first
+        # rename took it, the second found nothing to rename (WinError 2)
+        # and its chart never read.
+        lock = self.__dict__.setdefault('_chart_history_lock',
+                                        threading.Lock())
+        with lock:
+            target = history_path(self.status_path)
+            tmp = f'{target}.{os.getpid()}.{threading.get_ident()}.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump({f'{key}#{tf}': body
+                           for (key, tf), (_, body) in list(cache.items())},
+                          f)
+            written = atomicfile.replace(tmp, target)
+        if not written:
+            # Not kept either: a history held here but not on disk was
+            # answered from this cache for five minutes while the screen
+            # read the old file - a chart frozen hours back, saying
+            # nothing.
+            cache.pop((pair_key, timeframe_min), None)
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            return {'ok': False,
+                    'reason': 'the candles were read from MT5 but '
+                              'chart_history.json could not be written '
+                              '(held open by another program?)'}
         return self._history_summary(answer)
 
     @staticmethod
@@ -2928,6 +3000,15 @@ class Coordinator:
 
         every = float(self.config.get('STALE_LOG_EVERY_SEC', 60.0))
         now = self.clock()
+        started = getattr(self, '_started_clock', None)
+        if started is not None and now - started < float(
+                self.config.get('STARTUP_QUIET_SEC', 10.0)):
+            # The first seconds after a start: a leg has not sent its
+            # first price yet. Said on the screen and watched (a pending
+            # already resting is still pulled), but no warning and no
+            # re-subscribe - a fresh subscription is already on its way.
+            self.quoter.watch_dark(pair, reason)
+            return
         if now - self._dark_logged.get(key, 0.0) >= every:
             self._dark_logged[key] = now
             logging.critical('%s: %s', key, reason)

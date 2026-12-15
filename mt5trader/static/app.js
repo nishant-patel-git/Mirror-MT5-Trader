@@ -16,7 +16,21 @@
 (function () {
   'use strict';
 
+  // The screen asks for the status at most every REFRESH_MS, and never
+  // while the previous answer is still being fetched or drawn. The
+  // engine publishes for its OWN speed; a fixed timer that fired
+  // whatever happened to the last answer let polls pile up behind a
+  // slow redraw on a full desk ("Page Unresponsive"). When a redraw is
+  // slow the next poll waits longer (BUSY_FACTOR x the time it took),
+  // and a hidden tab polls only every HIDDEN_MS without drawing.
+  // Display only: a click is sent the moment it is made, never on a
+  // poll.
   var REFRESH_MS = 300;
+  var BUSY_FACTOR = 3;
+  var MAX_WAIT_MS = 3000;
+  var HIDDEN_MS = 2000;
+  //: A status request still unanswered after this is abandoned.
+  var POLL_TIMEOUT_MS = 4000;
   var DASH = '—';
 
   var state = {
@@ -435,6 +449,7 @@
     // sits off the right-hand edge, and "Positions opens into nothing"
     // is what that looks like from the outside.
     state.reveal = id;
+    writeLayout();
     render();
   }
 
@@ -443,6 +458,7 @@
     // Closing is a decision, and it is remembered: a ladder that came
     // back on the next poll would be a window that cannot be closed.
     state.closed[id] = true;
+    writeLayout();
     render();
   }
 
@@ -456,6 +472,8 @@
         : node.classList.contains('settings') ? panelId('settings')
           : node.classList.contains('chartwin')
             ? panelId('chart', node.dataset.pair)
+          : node.classList.contains('calcwin')
+            ? panelId('calc', node.dataset.pair)
           : node.classList.contains('fairwin')
             ? panelId('fair', node.dataset.pair)
             : node.classList.contains('algowin')
@@ -527,13 +545,90 @@
     }
   }
 
+  //: The windows whose being OPEN is part of the layout: the tools a
+  //: trader arranges (ladders open by themselves, the Algo window with
+  //: its Algo, the fair window with its pair's setting).
+  var SAVED_KINDS = ['chart', 'calc', 'monitor', 'grid'];
+
   function writeLayout() {
+    var tools = state.open.filter(function (id) {
+      return SAVED_KINDS.indexOf(id.split(':')[0]) >= 0;
+    });
+    if (tools.length) { layout._open = tools; } else { delete layout._open; }
     try {
       window.localStorage.setItem(LAYOUT_KEY, JSON.stringify(layout));
     } catch (e) {
       // A layout that cannot be saved is a layout that does not survive
       // a reload. Nothing else about the screen depends on it.
     }
+    saveLayoutToDesk();
+  }
+
+  // ...and on the desk itself, a second after the change: it survives a
+  // cleared browser and follows the desk to another screen. A
+  // preference: the engine never reads it, and nothing here can reach
+  // an order.
+  var layoutSaveTimer = null;
+  var layoutSaved = null;
+  function saveLayoutToDesk() {
+    // At most once a second, and only what changed: some windows write
+    // their layout on every redraw, which would keep a 'wait for a
+    // quiet second' from ever saving at all.
+    if (layoutSaveTimer) { return; }
+    layoutSaveTimer = window.setTimeout(function () {
+      layoutSaveTimer = null;
+      var body = JSON.stringify({layout: layout});
+      if (body === layoutSaved) { return; }
+      layoutSaved = body;
+      try {
+        fetch('/api/layout', {method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: body}).catch(function () {});
+      } catch (e) { /* a preference: never in the way */ }
+    }, 1000);
+  }
+
+  //: Whether this browser came up with a layout of its own. Read once,
+  //: at load: the first redraw places new windows by default and so
+  //: writes a layout before the desk's copy can arrive.
+  var hadOwnLayout = Object.keys(layout).length > 0;
+
+  function loadLayoutFromDesk() {
+    /* This browser has no layout of its own (a new browser, a cleared
+     * cache): take the desk's. Default places given meanwhile are
+     * replaced by it; a window the trader has moved since is not. */
+    if (hadOwnLayout) { return; }
+    fetch('/api/layout').then(function (r) { return r.json(); })
+      .then(function (body) {
+        if (!body || !body.layout || typeof body.layout !== 'object' ||
+            Array.isArray(body.layout) || state.layoutMoved) { return; }
+        layout = body.layout;
+        layoutSaved = JSON.stringify({layout: layout});
+        try {
+          window.localStorage.setItem(LAYOUT_KEY, JSON.stringify(layout));
+        } catch (e) { /* ignore */ }
+        state.layoutRestored = false;
+        if (state.lastAt !== undefined && state.lastAt !== null) {
+          restoreOpenTools(state.snapshot);
+          render();
+        }
+      }).catch(function () {});
+  }
+
+  function restoreOpenTools(snapshot) {
+    /* Once, on the first snapshot: the tools that were open when the
+     * layout was last saved come back, where the ladder they belong to
+     * is still on the desk. */
+    if (state.layoutRestored) { return; }
+    state.layoutRestored = true;
+    (layout._open || []).forEach(function (id) {
+      var kind = id.split(':')[0], key = id.split(':').slice(1).join(':');
+      if (SAVED_KINDS.indexOf(kind) < 0) { return; }
+      if (key && !((snapshot || {}).pairs || {})[key]) { return; }
+      if (state.open.indexOf(id) < 0 && !state.closed[id]) {
+        state.open.push(id);
+      }
+    });
   }
 
   function desktopBox() {
@@ -567,8 +662,8 @@
     // Deliberately NOT scrollWidth — a floating window contributes to
     // that, so the ceiling would grow as the window approached it and
     // the window would never stop.
-    var rightStop = desktop.scrollLeft + desktop.clientWidth
-      - KEEP_VISIBLE_PX;
+    var rightStop = Math.max(desktop.scrollLeft + desktop.clientWidth,
+                             layout._wide || 0) - KEEP_VISIBLE_PX;
     var bottomStop = desktop.scrollTop + desktop.clientHeight - 24;
     return {
       left: Math.min(Math.max(left, KEEP_VISIBLE_PX - width),
@@ -577,6 +672,72 @@
       // grabbed at all.
       top: Math.min(Math.max(top, 0), Math.max(bottomStop, 0))
     };
+  }
+
+  // -- snapping ------------------------------------------------------------
+  //
+  // A window dragged within SNAP_PX of another window's edge, or of the
+  // desk's, lands exactly on it: side by side, edge to edge, tops and
+  // bottoms in line - the tiled desk, without placing each by hand.
+  // LAYOUT ONLY: a drag never reaches the ladder underneath.
+
+  //: How close an edge must come to be caught, in pixels.
+  var SNAP_PX = 10;
+  //: The gap left between two windows snapped side by side.
+  var SNAP_GAP = 2;
+
+  function otherBoxes(node) {
+    /* Every other visible window, in the desk's own (scrolled) frame. */
+    var origin = desktopOrigin();
+    var out = [];
+    Array.prototype.forEach.call(document.querySelectorAll('#desktop > .window'),
+      function (other) {
+        if (other === node || other.classList.contains('maximized') ||
+            !other.offsetWidth) { return; }
+        var r = other.getBoundingClientRect();
+        out.push({left: r.left - origin.left, top: r.top - origin.top,
+                  right: r.right - origin.left, bottom: r.bottom - origin.top});
+      });
+    return out;
+  }
+
+  function nearest(value, candidates) {
+    var best = null;
+    candidates.forEach(function (c) {
+      var d = Math.abs(c - value);
+      if (d <= SNAP_PX && (best === null || d < Math.abs(best - value))) {
+        best = c;
+      }
+    });
+    return best === null ? value : best;
+  }
+
+  function snapTo(node, left, top) {
+    var w = node.offsetWidth, h = node.offsetHeight;
+    var xs = [0], ys = [0];
+    otherBoxes(node).forEach(function (b) {
+      // Beside it (either side), or edges in line with it.
+      xs.push(b.right + SNAP_GAP, b.left - w - SNAP_GAP, b.left,
+              b.right - w);
+      // Under or over it, or tops / bottoms in line.
+      ys.push(b.bottom + SNAP_GAP, b.top - h - SNAP_GAP, b.top,
+              b.bottom - h);
+    });
+    return {left: nearest(left, xs), top: nearest(top, ys)};
+  }
+
+  function snapEdges(node, width, height) {
+    /* Resizing: the right and bottom edges catch on the others'. */
+    var origin = desktopOrigin();
+    var r = node.getBoundingClientRect();
+    var left = r.left - origin.left, top = r.top - origin.top;
+    var rights = [], bottoms = [];
+    otherBoxes(node).forEach(function (b) {
+      rights.push(b.left - SNAP_GAP, b.right);
+      bottoms.push(b.top - SNAP_GAP, b.bottom);
+    });
+    return {w: nearest(left + width, rights) - left,
+            h: nearest(top + height, bottoms) - top};
   }
 
   function place(node, left, top) {
@@ -606,6 +767,11 @@
     node.classList.add('sized');
     node.style.width = w + 'px';
     node.style.height = h + 'px';
+    // A chart in it draws at its NEW size: measured again, not the size
+    // the ResizeObserver last reported, which arrives only after the
+    // next layout - after Tidy has already redrawn the chart.
+    Array.prototype.forEach.call(node.querySelectorAll('.cw-z, .cw-spread'),
+      function (box) { box._room = null; });
     return {w: w, h: h};
   }
 
@@ -727,7 +893,8 @@
       if (node.dataset.tidied) { return; }
       if (FLOATING_BY_DEFAULT.indexOf(id) >= 0) { floatByDefault(node, id); }
       else if (node.classList.contains('fairwin') ||
-               node.classList.contains('algowin')) {
+               node.classList.contains('algowin') ||
+               node.classList.contains('calcwin')) {
         fairFloatByDefault(node, id);
       }
       else if (node.classList.contains('chartwin')) {
@@ -822,7 +989,87 @@
   var TILE_MIDDLE_MIN_W = 560;
   //: How the right-hand column's height is shared: a chart is two plots
   //: and takes twice the fair window's share.
-  var TILE_WEIGHT = {chart: 2, fair: 1, grid: 1.5, settings: 1.5};
+  var TILE_WEIGHT = {chart: 2, calc: 1, fair: 1, grid: 1.5, settings: 1.5};
+  //: Pair columns (compact ladders) and the chart column never narrower
+  //: than these: wider than the screen, and the desk scrolls sideways.
+  var TILE_COLUMN_MIN_W = 360;
+  var TILE_CHART_MIN_W = 560;
+  //: The least height a window on the right is given. A chart window
+  //: spends its title, buttons and footer and halves the rest between
+  //: the z and the spread: 420px leaves each plot readable. Shared out
+  //: regardless, three charts came out at a third of the screen each -
+  //: plots too flat to read. When they do not fit down the screen at
+  //: this height they go into a second column beside the first (the
+  //: desk scrolls sideways to it).
+  var TILE_CHART_MIN_H = 420;
+  //: ...and any other window there (calculator, fair window, grid).
+  var TILE_RIGHT_MIN_H = 160;
+
+  function planRight(nodes, H, gap) {
+    /* How the right-hand windows go into columns, in taskbar order: as
+     * few columns as lets every window have its least height, and the
+     * windows shared evenly between them - so the last column is not
+     * one chart left on its own - unless the even share does not fit,
+     * when each column is filled in turn. */
+    var kinds = nodes.map(function (node) {
+      return panelIdOf(node).split(':')[0];
+    });
+    var least = kinds.map(function (kind) {
+      return kind === 'chart' ? TILE_CHART_MIN_H : TILE_RIGHT_MIN_H;
+    });
+    function fits(from, to) {             // nodes[from..to) in one column
+      var need = (to - from - 1) * gap;
+      for (var i = from; i < to; i++) { need += least[i]; }
+      return to - from === 1 || need <= H;
+    }
+    function filled() {
+      var out = [];
+      for (var from = 0; from < nodes.length;) {
+        var to = from + 1;
+        while (to < nodes.length && fits(from, to + 1)) { to++; }
+        out.push([from, to]);
+        from = to;
+      }
+      return out;
+    }
+    var columns = filled();
+    if (columns.length > 1) {
+      var even = [];
+      var per = Math.ceil(nodes.length / columns.length);
+      for (var start = 0; start < nodes.length; start += per) {
+        even.push([start, Math.min(nodes.length, start + per)]);
+      }
+      if (even.every(function (c) { return fits(c[0], c[1]); })) {
+        columns = even;
+      }
+    }
+    return {nodes: nodes, kinds: kinds, least: least, columns: columns};
+  }
+
+  function tileRight(plan, x, roomW, minW, H, gap, put) {
+    /* The planned columns side by side from `x`, each at least `minW`
+     * wide. In a column every window gets its least height first and
+     * the rest of the height is shared by TILE_WEIGHT - so a chart is
+     * never squeezed below its least by a calculator's share. */
+    var count = plan.columns.length;
+    if (!count) { return; }
+    var colW = Math.max(minW, (roomW - (count - 1) * gap) / count);
+    plan.columns.forEach(function (c, col) {
+      var left = x + col * (colW + gap);
+      var need = (c[1] - c[0] - 1) * gap, weight = 0, i;
+      for (i = c[0]; i < c[1]; i++) {
+        need += plan.least[i];
+        weight += TILE_WEIGHT[plan.kinds[i]] || 1;
+      }
+      var spare = Math.max(0, H - need), top = 0;
+      for (i = c[0]; i < c[1]; i++) {
+        var h = c[1] - c[0] === 1 ? H : plan.least[i] +
+          spare * (TILE_WEIGHT[plan.kinds[i]] || 1) / weight;
+        put(plan.nodes[i], left, top, colW, h);
+        top += h + gap;
+      }
+    });
+  }
 
   function tileWindows() {
     var desktop = el('desktop');
@@ -851,6 +1098,64 @@
                    w: Math.max(240, Math.round(w)),
                    h: Math.max(120, Math.round(h))});
     }
+    // EVERY LADDER COMPACT: one column per pair - the folded ladder on
+    // top, that pair's Algo window under it - the charts stacked down
+    // the right, and the Trading Monitor along the bottom of the pair
+    // columns if it is open. Each column and the charts keep a usable
+    // width; when they do not all fit, the desk SCROLLS sideways
+    // rather than squeezing them.
+    var compactAll = groups.ladder.length && groups.ladder.every(
+      function (node) { return node.classList.contains('compact'); });
+    if (compactAll) {
+      var algoOf = {};
+      groups.algo.forEach(function (node) {
+        algoOf[panelIdOf(node).split(':').slice(1).join(':')] = node;
+      });
+      var columns = groups.ladder.map(function (node) {
+        var key = panelIdOf(node).split(':').slice(1).join(':');
+        var algo = algoOf[key];
+        delete algoOf[key];
+        return {ladder: node, algo: algo};
+      });
+      Object.keys(algoOf).forEach(function (key) {
+        columns.push({ladder: null, algo: algoOf[key]});
+      });
+      var plan2 = planRight(groups.right, H, gap);
+      var rightW2 = groups.right.length
+        ? Math.max(TILE_CHART_MIN_W, Math.round(W * 0.25)) : 0;
+      var rightAll2 = rightW2 * plan2.columns.length +
+        gap * Math.max(0, plan2.columns.length - 1);
+      var colW = Math.max(TILE_COLUMN_MIN_W,
+                          (W - rightAll2 - (rightW2 ? gap : 0) -
+                           (columns.length - 1) * gap) / columns.length);
+      var monitorH = groups.monitor.length ? Math.round(H * 0.3) : 0;
+      var bottom = H - (monitorH ? monitorH + gap : 0);
+      columns.forEach(function (column, i) {
+        var left = i * (colW + gap), top = 0;
+        if (column.ladder) {
+          // Its own height, as folded: measured without a height a
+          // previous layout gave it.
+          column.ladder.style.height = '';
+          var natural = Math.ceil(
+            column.ladder.getBoundingClientRect().height) || 240;
+          put(column.ladder, left, 0, colW, natural);
+          top = Math.max(natural, 120) + gap;
+        }
+        if (column.algo) {
+          put(column.algo, left, top, colW, bottom - top);
+        }
+      });
+      var columnsW = columns.length * (colW + gap) - gap;
+      groups.monitor.forEach(function (node) {
+        put(node, 0, bottom + gap, columnsW, monitorH);
+      });
+      if (groups.right.length) {
+        var rx = columnsW + gap;
+        tileRight(plan2, rx, Math.max(rightAll2, W - rx), rightW2, H, gap,
+                  put);
+      }
+      return finishTile(placed, desktop);
+    }
     // EVERYTHING ON ONE SCREEN where it can be: with two ladders, two
     // Algo windows and the charts, the right-hand column would start
     // past the edge - so the ladders and the middle column give up to
@@ -864,7 +1169,9 @@
     var ladderW = TILE_LADDER_W;
     var leftW = groups.ladder.length * (ladderW + gap) +
       (middleW ? middleW + gap : 0);
-    var wantRight = groups.right.length ? TILE_RIGHT_MIN_W : 0;
+    var plan = planRight(groups.right, H, gap);
+    var wantRight = plan.columns.length * TILE_RIGHT_MIN_W +
+      Math.max(0, plan.columns.length - 1) * gap;
     if (leftW + wantRight > W && leftW > 0) {
       var scale = Math.max(TILE_MIN_SCALE, (W - wantRight) / leftW);
       ladderW = Math.floor(ladderW * scale);
@@ -886,21 +1193,20 @@
       put(node, x, top, middleW, H - top);
     });
     if (middleW) { x += middleW + gap; }
-    var n = groups.right.length;
-    if (n) {
-      var rightW = Math.max(W - x, TILE_RIGHT_MIN_W);
-      var weights = groups.right.map(function (node) {
-        return TILE_WEIGHT[panelIdOf(node).split(':')[0]] || 1;
-      });
-      var total = weights.reduce(function (a, b) { return a + b; }, 0);
-      var room = H - (n - 1) * gap, top = 0;
-      groups.right.forEach(function (node, i) {
-        var h = room * weights[i] / total;
-        put(node, x, top, rightW, h);
-        top += h + gap;
-      });
+    if (groups.right.length) {
+      tileRight(plan, x, Math.max(W - x, wantRight), TILE_RIGHT_MIN_W, H,
+                gap, put);
     }
+    return finishTile(placed, desktop);
+  }
+
+  function finishTile(placed, desktop) {
     layout = {};
+    // How far right Tidy laid the desk out. Past the screen's edge, the
+    // desk scrolls sideways to it, and nothing pulls those windows back.
+    var extent = 0;
+    placed.forEach(function (p) { extent = Math.max(extent, p.left + p.w); });
+    if (extent > desktop.clientWidth) { layout._wide = extent; }
     placed.forEach(function (p) {
       var id = panelIdOf(p.node);
       delete p.node.dataset.tidied;
@@ -979,8 +1285,9 @@
       // desktop under the window, and an origin captured at grab time
       // would then be stale by exactly that scroll.
       var frame = desktopOrigin();
-      var at = place(node, event.clientX - grabX - frame.left,
-                     event.clientY - grabY - frame.top);
+      var snapped = snapTo(node, event.clientX - grabX - frame.left,
+                           event.clientY - grabY - frame.top);
+      var at = place(node, snapped.left, snapped.top);
       layout[panelIdOf(node)].left = at.left;
       layout[panelIdOf(node)].top = at.top;
     }
@@ -990,6 +1297,7 @@
       document.removeEventListener('pointermove', move);
       document.removeEventListener('pointerup', drop);
       if (moved) {
+        state.layoutMoved = true;
         writeLayout();
         render();
       }
@@ -1014,8 +1322,9 @@
     node.classList.add('dragging');
 
     function move(event) {
-      var to = size(node, box.width + (event.clientX - startX),
-                    box.height + (event.clientY - startY));
+      var edge = snapEdges(node, box.width + (event.clientX - startX),
+                           box.height + (event.clientY - startY));
+      var to = size(node, edge.w, edge.h);
       // Dragged by hand: the size is the trader's from here on, and
       // is restored exactly rather than recomputed.
       layout[id] = Object.assign({}, layout[id],
@@ -1067,10 +1376,7 @@
       cog.addEventListener('click', function (e) {
         e.preventDefault();
         e.stopPropagation();
-        var ladder = document.querySelector(
-          '.ladder[data-pair="' + cssEscape(key) + '"]');
-        if (ladder) { openLadderSettings(ladder, key); }
-        else { toast('open the ' + key + ' ladder to reach its settings'); }
+        settingsFor(key);
       });
     });
     el('desktop').appendChild(node);
@@ -1092,6 +1398,9 @@
      */
     var id = panelId('fair', key);
     if (on) { openPanel(id); } else { closePanel(id); }
+    // A deleted pair's window: closed, and nothing saved for a pair
+    // that is gone.
+    if (!(state.snapshot.pairs || {})[key]) { return; }
     setPair(key, {algo_window: !!on});
     var row = (state.snapshot.pairs || {})[key];
     if (row) { row.algo_window = !!on; }           // before the next poll
@@ -1127,12 +1436,333 @@
   // timeframe they ARE its bands. Drawn in SVG: nothing is loaded from
   // outside.
 
-  //: Candles drawn. The bands are worked out over the history before
-  //: them too, so the first one drawn already has its band.
-  var CHART_SHOWN = 100;
+  //: Candles on screen before any zoom: wide enough to read each one.
+  //: The bands are worked out over the history before them too, so the
+  //: first one drawn already has its band.
+  var CHART_SHOWN = 60;
+  //: The fewest candles a zoom goes in to.
+  var CHART_MIN_SHOWN = 10;
   //: How old a history may be before the engine is asked again. The
   //: engine reuses its own for five minutes as well.
   var CHART_HISTORY_MS = 300000;
+  //: The longest a history request is waited for before it is asked
+  //: again: the engine's answer is polled for 30 s.
+  var CHART_BUSY_MS = 45000;
+  //: A history this old is out of date, and the window says so: MT5's
+  //: candles stop there and only the live ones carry on.
+  var CHART_STALE_MS = 2 * CHART_HISTORY_MS;
+  //: The right margin a chart with a price tag keeps for it: room for
+  //: "-1234.56" in the tag's bold 11 px.
+  var CHART_TAG_ROOM = 62;
+
+  // -- the position calculator -------------------------------------------
+  //
+  // One per ladder: capital at risk for a size, a stop and a target, at
+  // MT5's own margin for one spread and this ladder's commission. Filled
+  // from the ladder's live prices, k and lots; every input can be typed
+  // over. A CALCULATION ONLY: nothing in it reaches an order.
+
+  function calcPosition(inp, ctx) {
+    /* Capital at risk for one spread trade. Pure arithmetic, so it can
+     * be checked with a calculator:
+     *   k = money per 1.00 of spread for ONE Qty (leg B's lots x its
+     *     contract size: spread_units) - the one multiplier every
+     *     spread-to-money conversion uses;
+     *   margin = what MT5 says ONE spread ties up on the side traded,
+     *     both accounts together (margin_per_spread_buy / _sell);
+     *   commission = this ladder's commission for one spread's round
+     *     turn, both legs, both ends (commission_per_spread);
+     *   loss at the stop and profit at the target are the spread's move
+     *     times k x Qty, commission on top.
+     * Anything not known is null - never a zero. */
+    var out = {error: null};
+    var k = ctx.k;
+    if (!k || !isFinite(k)) {
+      out.error = 'k (money per 1.00 of spread) is not known yet - it ' +
+        'needs leg B’s contract size from MT5';
+      return out;
+    }
+    var side = inp.side === 'SELL' ? 'SELL' : 'BUY';
+    var marginPerQty = side === 'SELL' ? ctx.marginSell : ctx.marginBuy;
+    marginPerQty = marginPerQty ? Number(marginPerQty) : null;
+    var perQty = ctx.notional ? Number(ctx.notional) : null;
+    var commission = inp.commission;
+    if (commission === null || commission === undefined ||
+        commission === '' || isNaN(commission)) {
+      commission = ctx.commission;
+    }
+    out.commissionKnown = commission !== null && commission !== undefined &&
+      isFinite(commission);
+    var commPerQty = out.commissionKnown ? Number(commission) : 0;
+    var size = Number(inp.size) || 0;
+    var qty;
+    if (inp.sizeBy === 'MARGIN') {
+      if (!marginPerQty) {
+        out.error = 'MT5 has not priced the margin for one spread of ' +
+          'this ladder yet - size it by Qty until it has';
+        return out;
+      }
+      qty = size / marginPerQty;
+    } else if (inp.sizeBy === 'NOTIONAL') {
+      if (!perQty) {
+        out.error = 'the value of one spread is not known yet - it needs ' +
+          'both legs’ prices and contract sizes';
+        return out;
+      }
+      qty = size / perQty;
+    } else {
+      qty = size;
+    }
+    out.qty = qty;
+    out.k = k;
+    out.notional = perQty === null ? null : perQty * qty;
+    out.notionalB = ctx.notionalB ? ctx.notionalB * qty : null;
+    out.margin = marginPerQty === null ? null : marginPerQty * qty;
+    out.point = k * qty;
+    out.commission = out.commissionKnown ? commPerQty * qty : null;
+    out.breakEvenPts = out.commissionKnown && out.point
+      ? out.commission / out.point : null;
+    var capital = inp.capital || ctx.equity || null;
+    out.capital = capital;
+    out.marginPct = capital && out.margin !== null
+      ? out.margin / capital * 100 : null;
+    out.leverage = out.margin && out.notional !== null
+      ? out.notional / out.margin : null;
+    var sign = side === 'SELL' ? -1 : 1;
+    function level(x) {
+      return x === null || x === undefined || x === '' || isNaN(x)
+        ? null : Number(x);
+    }
+    // Blank entry: the price a click would take now - the ask for a
+    // long, the bid for a short.
+    var entry = level(inp.entry);
+    if (entry === null) {
+      entry = level(side === 'SELL' ? ctx.bid : ctx.ask);
+    }
+    out.entry = entry;
+    var sl = level(inp.sl), tp = level(inp.tp);
+    if (sl !== null && entry !== null) {
+      var dist = sign * (entry - sl);
+      out.stopPts = dist;
+      if (dist <= 0) {
+        out.stopError = 'the stop is on the wrong side of the entry';
+      } else {
+        out.lossGross = dist * out.point;
+        out.loss = out.lossGross + commPerQty * qty;
+        out.lossPct = capital ? out.loss / capital * 100 : null;
+        out.lossOfMargin = out.margin ? out.loss / out.margin * 100 : null;
+        // The size that loses exactly the risk % at this stop,
+        // commission in.
+        var risk = capital && inp.riskPct ? capital * inp.riskPct / 100
+          : null;
+        var lossPerQty = dist * k + commPerQty;
+        out.riskMoney = risk;
+        out.riskQty = risk ? risk / lossPerQty : null;
+        out.riskMargin = out.riskQty === null || !marginPerQty ? null
+          : out.riskQty * marginPerQty;
+      }
+    }
+    if (tp !== null && entry !== null) {
+      var gain = sign * (tp - entry);
+      out.targetPts = gain;
+      if (gain <= 0) {
+        out.targetError = 'the target is on the wrong side of the entry';
+      } else {
+        out.profit = gain * out.point - commPerQty * qty;
+        out.profitPct = capital ? out.profit / capital * 100 : null;
+      }
+    }
+    if (out.loss && out.profit !== undefined) {
+      out.rr = out.profit / out.loss;
+    }
+    // The hedge coming apart: leg B moving this far against leg A.
+    if (inp.stressPct && out.notionalB !== null) {
+      out.stressLoss = out.notionalB * inp.stressPct / 100;
+      out.stressPct = capital ? out.stressLoss / capital * 100 : null;
+    }
+    return out;
+  }
+
+  function calcContext(row) {
+    /* What the ladder knows, for the calculator: k, MT5's margin for
+     * one spread each way, the value of one spread, this ladder's
+     * commission, the touch, and the capital both accounts hold. */
+    var market = row.market || {};
+    var accounts = (state.snapshot || {}).accounts || {};
+    var names = [row.account_a, row.account_b].filter(function (name, i, all) {
+      return name && all.indexOf(name) === i;
+    });
+    var equity = null;
+    names.forEach(function (name) {
+      var e = (accounts[name] || {}).equity;
+      if (e === null || e === undefined || !isFinite(e)) { equity = NaN; }
+      else if (equity === null) { equity = Number(e); }
+      else { equity += Number(e); }
+    });
+    // An account not read is UNKNOWN capital, never a smaller one.
+    if (equity !== null && !isFinite(equity)) { equity = null; }
+    var midB = market.leg_b_mid || (market.leg_b_bid && market.leg_b_ask
+      ? (market.leg_b_bid + market.leg_b_ask) / 2 : null);
+    return {
+      k: row.spread_units,
+      marginBuy: row.margin_per_spread_buy,
+      marginSell: row.margin_per_spread_sell,
+      notional: perSpread(Object.assign({}, row, {market: Object.assign(
+        {}, market, {
+          leg_a_mid: market.leg_a_mid || (market.leg_a_bid && market.leg_a_ask
+            ? (market.leg_a_bid + market.leg_a_ask) / 2 : null),
+          leg_b_mid: midB})}), 'BUY', 'notional'),
+      notionalB: row.contract_b && midB
+        ? (row.clip_lots_b || 1) * row.contract_b * midB : null,
+      commission: row.commission_per_spread,
+      bid: row.short_spread !== undefined ? row.short_spread
+        : market.short_spread,
+      ask: row.long_spread !== undefined ? row.long_spread
+        : market.long_spread,
+      equity: equity
+    };
+  }
+
+  function calcOpen(key) {
+    return state.open.indexOf(panelId('calc', key)) >= 0;
+  }
+
+  function calcNode(key) {
+    var existing = document.querySelector(
+      '.calcwin[data-pair="' + cssEscape(key) + '"]');
+    if (existing) { return existing; }
+    var node = el('calc-template').content.firstElementChild.cloneNode(true);
+    node.dataset.pair = key;
+    node.querySelector('.close').addEventListener('click', function () {
+      closePanel(panelId('calc', key));
+    });
+    // Every input recomputes at once; the figures are redrawn on every
+    // snapshot as well, so they follow the live price.
+    ['input', 'change'].forEach(function (kind) {
+      node.querySelector('.pc-form').addEventListener(kind, function () {
+        renderCalcWindow(key, (state.snapshot.pairs || {})[key] || {});
+      });
+    });
+    // A first size: the ladder's own Qty.
+    var row = (state.snapshot.pairs || {})[key] || {};
+    node.querySelector('.pc-size').value = row.default_quantity || 1;
+    el('desktop').appendChild(node);
+    return node;
+  }
+
+  function renderCalcWindow(key, row) {
+    var node = calcNode(key);
+    node.querySelector('.pc-pair').textContent =
+      (row.name || key) + ' · Calc';
+    function val(cls) { return node.querySelector(cls).value; }
+    function num(cls) {
+      var v = val(cls);
+      return v === '' ? null : Number(v);
+    }
+    var digits = digitsFor(row.increment);
+    var sizeBy = val('.pc-size-by');
+    node.querySelector('.pc-size-label').textContent = sizeBy === 'MARGIN'
+      ? 'Total margin $' : sizeBy === 'NOTIONAL' ? 'Position $' : 'Qty';
+    var ctx = calcContext(row);
+    // What blank means, said in the boxes themselves.
+    node.querySelector('.pc-capital').placeholder =
+      ctx.equity === null ? 'equity' : String(Math.round(ctx.equity));
+    node.querySelector('.pc-comm').placeholder =
+      ctx.commission === null || ctx.commission === undefined ? 'ladder'
+        : fmt(Number(ctx.commission), 2);
+    var side = val('.pc-side');
+    var now = side === 'SELL' ? ctx.bid : ctx.ask;
+    node.querySelector('.pc-entry').placeholder =
+      now === null || now === undefined ? 'now' : 'now ' + fmt(now, digits);
+    var r = calcPosition({
+      side: side, sizeBy: sizeBy, size: num('.pc-size'),
+      entry: num('.pc-entry'), sl: num('.pc-sl'), tp: num('.pc-tp'),
+      commission: num('.pc-comm'), capital: num('.pc-capital'),
+      riskPct: num('.pc-risk'), stressPct: num('.pc-stress')}, ctx);
+    var out = node.querySelector('.pc-out');
+    if (r.error) {
+      out.innerHTML = '<div class="hint">' + escapeHtml(r.error) + '</div>';
+      return;
+    }
+    function k(label, value, cls, title, wide) {
+      return '<div class="pc-kv' + (wide ? ' wide' : '') + '"' +
+        (title ? ' title="' + escapeHtml(title) + '"' : '') + '><span>' +
+        label + '</span><b' + (cls ? ' class="' + cls + '"' : '') + '>' +
+        value + '</b></div>';
+    }
+    function pct(x, d) {
+      return x === null || x === undefined || !isFinite(x) ? DASH
+        : fmt(x, d === undefined ? 1 : d) + '%';
+    }
+    function pts(x) {
+      return x === null || x === undefined || !isFinite(x) ? DASH
+        : fmt(x, digits) + ' pts';
+    }
+    var noComm = r.commissionKnown ? ''
+      : ' <small>+ commission not known</small>';
+    var html = '<div class="pc-head">Position</div><div class="pc-grid">' +
+      k('Qty', qty(Math.round(r.qty * 100) / 100), '',
+        'spreads: leg A ' + qty((row.clip_lots_a || 0) * r.qty) +
+        ' lots, leg B ' + qty((row.clip_lots_b || 0) * r.qty) + ' lots') +
+      k('Position', money(r.notional), '',
+        'both legs’ value at the mid now, lots x contract x price') +
+      k('Margin', money(r.margin), '',
+        r.margin === null ? 'MT5 has not priced the margin for one spread ' +
+          'yet' : 'what MT5 says this ties up, both accounts together, ' +
+          (side === 'SELL' ? 'selling' : 'buying') + ' the spread') +
+      k('Of capital', pct(r.marginPct), r.marginPct > 50 ? 'down' : '',
+        'margin against ' + money(r.capital)) +
+      k('$ per point', money(r.point), '',
+        '1.00 of spread = k ' + money(r.k) + ' per Qty, x ' +
+        qty(Math.round(r.qty * 100) / 100) + ' Qty') +
+      k('Leverage', r.leverage === null ? DASH : fmt(r.leverage, 1) + 'x',
+        '', 'position / margin') +
+      k('Commission', money(r.commission), '',
+        'one round turn, both legs, both ends - this ladder’s ' +
+        'commission per spread x Qty') +
+      k('Break-even', pts(r.breakEvenPts), '',
+        'how far the spread must move to pay the commission') +
+      k('Entry', fmt(r.entry, digits), '',
+        'blank: the ask for a long, the bid for a short, now') +
+      '</div><div class="pc-head">At the stop and the target</div>' +
+      '<div class="pc-grid">';
+    if (r.stopError) {
+      html += k('Stop', r.stopError, 'down', '', true);
+    } else {
+      html += k('Stop distance', pts(r.stopPts)) +
+        k('Loss at stop', r.loss === undefined ? DASH
+          : money(-r.loss) + noComm,
+          r.loss === undefined ? '' : 'down', 'the move times $ per point, ' +
+          'plus commission') +
+        k('Of capital', pct(r.lossPct, 2), r.lossPct > 5 ? 'down' : '') +
+        k('Of margin', pct(r.lossOfMargin));
+    }
+    if (r.targetError) {
+      html += k('Target', r.targetError, 'down', '', true);
+    } else {
+      html += k('Target distance', pts(r.targetPts)) +
+        k('Profit at target', r.profit === undefined ? DASH
+          : money(r.profit) + noComm, r.profit > 0 ? 'up' : '',
+          'the move times $ per point, less commission') +
+        k('Of capital', pct(r.profitPct, 2)) +
+        k('Reward : risk', r.rr === undefined ? DASH
+          : fmt(r.rr, 2) + ' : 1', r.rr >= 1 ? 'up' : (r.rr ? 'down' : ''));
+    }
+    html += '</div><div class="pc-head">Sizing</div>' +
+      '<div class="pc-grid">' +
+      k('Size for ' + pct(num('.pc-risk'), 1) + ' risk',
+        r.riskQty === null || r.riskQty === undefined ? DASH
+          : qty(Math.floor(r.riskQty * 100) / 100) + ' Qty', '',
+        'the size whose loss at this stop, commission in, is ' +
+        money(r.riskMoney) + ' - margin ' + money(r.riskMargin) +
+        ' (rounded down)', true) +
+      k('Stress: leg B ' + pct(num('.pc-stress'), 0) + ' vs A',
+        r.stressLoss === undefined ? DASH : money(-r.stressLoss) +
+          ' · ' + pct(r.stressPct, 0) + ' of capital', 'down',
+        'what the hedge loses if leg B moves this far against leg A', true) +
+      '</div>';
+    out.innerHTML = html;
+  }
 
   function chartOpen(key) {
     return state.open.indexOf(panelId('chart', key)) >= 0;
@@ -1162,6 +1792,59 @@
       });
       box.addEventListener('mouseleave', function () { chartUnhover(node); });
     });
+    // ZOOM AND PAN, per chart window: the wheel zooms, a drag scrolls
+    // back in time, a double-click comes back to now. Both charts move
+    // together - the z and the spread are always the same candles.
+    // Display only: nothing here reaches an order.
+    [node.querySelector('.cw-z'), node.querySelector('.cw-spread')]
+      .forEach(function (box) {
+        box.addEventListener('wheel', function (e) {
+          e.preventDefault();
+          chartZoom(node, key, e.deltaY > 0 ? 1.25 : 0.8);
+        }, {passive: false});
+        box.addEventListener('mousedown', function (e) {
+          if (e.button !== 0) { return; }
+          var view = chartView(key);
+          var startX = e.clientX, startBack = view.back;
+          var width = Math.max(box.clientWidth - 60, 50);
+          box.classList.add('dragging');
+          function move(ev) {
+            var candles = (ev.clientX - startX) / width * view.shown;
+            chartPan(node, key, startBack + Math.round(candles));
+          }
+          function up() {
+            box.classList.remove('dragging');
+            document.removeEventListener('mousemove', move);
+            document.removeEventListener('mouseup', up);
+          }
+          document.addEventListener('mousemove', move);
+          document.addEventListener('mouseup', up);
+          e.preventDefault();
+        });
+        box.addEventListener('dblclick', function () {
+          chartResetView(node, key);
+        });
+      });
+    node.querySelector('.cw-zoom-in').addEventListener('click', function () {
+      chartZoom(node, key, 0.8);
+    });
+    node.querySelector('.cw-zoom-out').addEventListener('click', function () {
+      chartZoom(node, key, 1.25);
+    });
+    node.querySelector('.cw-zoom-reset').addEventListener('click',
+      function () { chartResetView(node, key); });
+    node.querySelector('.cw-vp-toggle').addEventListener('click',
+      function () {
+        state.chartVp = !chartVpOn();
+        try {
+          window.localStorage.setItem('mt5trader.chartVp',
+                                      state.chartVp ? '1' : '0');
+        } catch (err) { /* a preference */ }
+        document.querySelectorAll('.chartwin').forEach(function (w) {
+          w.dataset.drawn = '';
+          if (w.dataset.pair) { chartRedraw(w.dataset.pair); }
+        });
+      });
     node.querySelectorAll('.cw-tfs button').forEach(function (button) {
       button.addEventListener('click', function () {
         state.chartTf[key] = parseInt(button.dataset.tf, 10) || 15;
@@ -1172,6 +1855,78 @@
     });
     el('desktop').appendChild(node);
     return node;
+  }
+
+  function chartView(key) {
+    /* How many candles are shown, and how far back from the latest the
+     * right-hand edge is. Per chart window, kept while it is open. */
+    state.chartView = state.chartView || {};
+    if (!state.chartView[key]) {
+      state.chartView[key] = {shown: CHART_SHOWN, back: 0, total: 0};
+    }
+    return state.chartView[key];
+  }
+
+  function chartZoom(node, key, factor) {
+    var view = chartView(key);
+    var most = Math.max(view.total || CHART_SHOWN, CHART_MIN_SHOWN);
+    view.shown = Math.max(CHART_MIN_SHOWN,
+                          Math.min(most, Math.round(view.shown * factor)));
+    view.back = Math.max(0, Math.min(view.back, most - view.shown));
+    node.dataset.drawn = '';
+    drawChart(node, key);
+  }
+
+  function chartPan(node, key, back) {
+    var view = chartView(key);
+    var most = Math.max((view.total || 0) - view.shown, 0);
+    var next = Math.max(0, Math.min(back, most));
+    if (next === view.back) { return; }
+    view.back = next;
+    node.dataset.drawn = '';
+    drawChart(node, key);
+  }
+
+  function chartResetView(node, key) {
+    var view = chartView(key);
+    view.shown = CHART_SHOWN;
+    view.back = 0;
+    node.dataset.drawn = '';
+    drawChart(node, key);
+  }
+
+  function chartVpOn() {
+    /* The volume profile, on unless the trader turned it off (per
+     * browser). */
+    if (state.chartVp === undefined) {
+      try {
+        state.chartVp = window.localStorage.getItem('mt5trader.chartVp')
+          !== '0';
+      } catch (err) { state.chartVp = true; }
+    }
+    return state.chartVp;
+  }
+
+  function volumeProfile(candles, lo, hi, rows) {
+    /* [{lo, hi, v}] - the volume in each of `rows` even price bands
+     * from lo to hi, over the candles given. Each candle's volume sits
+     * at the prices its FINER bars closed at (`f`: [price, volume]),
+     * not all at its close. [] when no candle carries any: no profile,
+     * never an invented one. */
+    var step = (hi - lo) / rows, out = [];
+    for (var r = 0; r < rows; r++) {
+      out.push({lo: lo + r * step, hi: lo + (r + 1) * step, v: 0});
+    }
+    var total = 0;
+    candles.forEach(function (c) {
+      (c && c.f || []).forEach(function (pv) {
+        var i = Math.floor((pv[0] - lo) / step);
+        if (i < 0 || i >= rows || !(pv[1] > 0)) { return; }
+        out[i].v += pv[1];
+        total += pv[1];
+      });
+    });
+    return total > 0 ? out : [];
   }
 
   function chartRedraw(key) {
@@ -1207,7 +1962,11 @@
     var id = key + '#' + tf;
     var held = state.chartHistFetch[id] || {};
     var at = Date.now();
-    if (held.busy) { return; }
+    // Busy, unless for longer than any answer takes - a request that
+    // never came back must not hold the chart on an old history for
+    // good - or the trader pressed the timeframe button, which always
+    // asks again.
+    if (held.busy && !now && at - held.at < CHART_BUSY_MS) { return; }
     if (!now && held.at && at - held.at < 15000) { return; }
     state.chartHistFetch[id] = {busy: true, at: at};
     function finish(body) {
@@ -1223,10 +1982,16 @@
     read().then(function (body) {
       var fresh = body && body.ok && body.at &&
         Date.now() - body.at * 1000 < CHART_HISTORY_MS;
-      if (fresh) { return finish(body); }
+      if (fresh) {
+        delete state.chartHistNote[id];
+        return finish(body);
+      }
       if (body && body.ok) { state.chartHist[id] = body; }
-      // Asked already, a moment ago: wait for that answer.
-      if (held.asked && at - held.asked < 20000) { return finish(null); }
+      // Asked already, a moment ago: wait for that answer - unless the
+      // trader pressed the timeframe button, which asks again now.
+      if (!now && held.asked && at - held.asked < 20000) {
+        return finish(null);
+      }
       held.asked = at;
       return fetch('/api/command', {
         method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -1245,14 +2010,33 @@
             if (result && result.pending && ++tries < 120) {
               return window.setTimeout(poll, 250);
             }
+            if (result && result.pending) {
+              state.chartHistNote[id] = 'the engine did not answer in ' +
+                '30 s - it may be busy; asking again shortly';
+              return finish(null);
+            }
             var data = (result && result.data) || {};
             if (!result || result.ok === false || data.ok === false) {
               state.chartHistNote[id] = (result && result.error) ||
                 data.reason || 'no answer from the engine';
               return finish(null);
             }
-            delete state.chartHistNote[id];
-            read().then(finish).catch(function () { finish(null); });
+            read().then(function (body) {
+              // The engine says it wrote a history at `data.at`; the
+              // file must now hold that one, not an older one.
+              if (body && body.ok && data.at && body.at &&
+                  body.at + 1 < data.at) {
+                state.chartHistNote[id] = 'the engine read the candles ' +
+                  'at ' + chartClock(data.at, true) + ' but the file ' +
+                  'still holds ' + chartClock(body.at, true);
+              } else {
+                delete state.chartHistNote[id];
+              }
+              finish(body);
+            }).catch(function () { finish(null); });
+          }).catch(function () {
+            state.chartHistNote[id] = 'no answer from the web screen';
+            finish(null);
           });
         })();
       });
@@ -1287,7 +2071,8 @@
   //: chart a trader already reads; the entry lines keep Arrow-statarb's.
   var CHART = {up: '#198754', down: '#dc3545', stop: '#6c757d',
                mean: '#fd7e14', sd: 'rgba(13,110,253,.55)',
-               grid: 'rgba(128,128,128,.25)', text: '#6c757d'};
+               grid: 'rgba(128,128,128,.25)', text: '#6c757d',
+               axis: '#343a40'};
 
   function mergeLive(history, live, seconds, anchor, since) {
     /* MT5's candles with the live 10-second ones folded into them: a
@@ -1296,6 +2081,8 @@
     var byT = {};
     var out = history.map(function (c) {
       var copy = {t: c.t, o: c.o, h: c.h, l: c.l, c: c.c};
+      // Volume rides along where MT5 gave it: the profile reads it.
+      if (c.f) { copy.f = c.f; copy.v = c.v; }
       byT[c.t] = copy;
       return copy;
     });
@@ -1341,6 +2128,32 @@
     return candles;
   }
 
+  /* A chart box's size, as the browser last laid it out.
+   *
+   * Read from `clientWidth` on every poll, the size forced a layout of
+   * the whole desk once per chart - the chart's read came straight
+   * after the previous window's writes. A ResizeObserver is told the
+   * size AFTER the browser's own layout, for free; the box is measured
+   * directly only the first time it is seen, or when a window is sized
+   * (`size` forgets it). A resize shows on the next poll, whose stamp
+   * then differs and redraws the chart. */
+  var boxSizes = typeof ResizeObserver === 'function'
+    ? new ResizeObserver(function (entries) {
+      entries.forEach(function (entry) {
+        var box = entry.target;
+        box._room = {w: box.clientWidth, h: box.clientHeight};
+      });
+    }) : null;
+
+  function boxSize(box) {
+    if (!boxSizes) { return {w: box.clientWidth, h: box.clientHeight}; }
+    if (!box._room) {
+      box._room = {w: box.clientWidth, h: box.clientHeight};
+      boxSizes.observe(box);
+    }
+    return box._room;
+  }
+
   function svgCandles(box, candles, opts) {
     /* One candlestick plot at the box's own pixel size, so the labels
      * are crisp. Candles sit on the CLOCK: a stretch the broker sent
@@ -1352,9 +2165,16 @@
      * `opts.lines` [{y, colour, dash, cls}] go straight across;
      * `opts.curves` [{value(c), colour, dash, cls}] follow the candles,
      * like a band. Returns the SVG and the geometry the hover reads. */
-    var w = Math.max(box.clientWidth, 200);
-    var h = Math.max(box.clientHeight, 120);
-    var left = 52, right = 8, top = 8, bottom = 18;
+    // The room the box actually has: a window dragged small draws a
+    // small chart, rather than a full-size one cropped by its frame.
+    var room = boxSize(box);
+    var w = Math.max(room.w, 120);
+    var h = Math.max(room.h, 50);
+    // With a price tag, the right margin is the TAG's: it sits beside
+    // the newest candle, never on it. The same width on the z and the
+    // spread chart, so the two keep the same candle slots.
+    var left = 52, right = opts.nowTag ? CHART_TAG_ROOM : 8, top = 8,
+        bottom = 20;
     var lines = opts.lines || [], curves = opts.curves || [];
     var n = candles.length;
     var ys = [];
@@ -1381,21 +2201,101 @@
       return left + (times[i] + seconds / 2 - t0) / (t1 - t0) * plotW;
     }
     function Y(v) { return top + (hi - v) / (hi - lo) * (h - top - bottom); }
-    var body = Math.max(1, Math.min(12, slot * 0.7));
+    var body = Math.max(2, Math.min(14, slot * 0.7));
     var svg = '<svg width="' + w + '" height="' + h + '" viewBox="0 0 ' +
       w + ' ' + h + '" xmlns="http://www.w3.org/2000/svg">';
-    // Ticks the caller names (z: whole sigmas), or five even ones.
-    var ticks = (opts.ticks || [0, 1, 2, 3, 4].map(function (k) {
-      return lo + (hi - lo) * k / 4;
-    })).filter(function (v) { return v >= lo && v <= hi; });
+    // Ticks the caller names (z: whole sigmas), or ROUND numbers - 1,
+    // 2, 2.5 or 5 times a power of ten - not even slices of whatever
+    // the range happens to be (which read 146.1903, 67.4153...).
+    var digits = opts.digits;
+    var ticks = opts.ticks;
+    if (!ticks) {
+      var want = Math.max(2, Math.min(6, Math.floor((h - top - bottom) / 28)));
+      var raw = (hi - lo) / want;
+      var mag = Math.pow(10, Math.floor(Math.log(raw) / Math.LN10));
+      var step = [1, 2, 2.5, 5, 10].map(function (k) { return k * mag; })
+        .filter(function (v) { return v >= raw; })[0] || 10 * mag;
+      ticks = [];
+      for (var v0 = Math.ceil(lo / step) * step; v0 <= hi + 1e-9;
+           v0 += step) {
+        ticks.push(Math.abs(v0) < step * 1e-9 ? 0 : v0);
+      }
+      digits = Math.max(0, -Math.floor(Math.log(step) / Math.LN10 + 1e-9)) +
+        (Math.abs(step / mag - 2.5) < 1e-9 ? 1 : 0);
+    }
+    ticks = ticks.filter(function (v) { return v >= lo && v <= hi; });
+    // Thinned to the room there is: a label every 14 px at least, so a
+    // small window shows fewer numbers rather than numbers on numbers.
+    var most = Math.max(2, Math.floor((h - top - bottom) / 14) + 1);
+    if (ticks.length > most) {
+      var every = Math.ceil((ticks.length - 1) / (most - 1));
+      ticks = ticks.filter(function (_v, i) {
+        return i % every === 0 || i === ticks.length - 1;
+      });
+    }
     ticks.forEach(function (v) {
       svg += '<line x1="' + left + '" x2="' + (w - right) + '" y1="' +
         Y(v).toFixed(1) + '" y2="' + Y(v).toFixed(1) + '" stroke="' +
         CHART.grid + '" stroke-width="1"/>' +
-        '<text x="' + (left - 4) + '" y="' + (Y(v) + 3).toFixed(1) +
-        '" text-anchor="end" font-size="10" fill="' + CHART.text + '">' +
-        v.toFixed(opts.digits) + '</text>';
+        '<text x="' + (left - 4) + '" y="' + (Y(v) + 4).toFixed(1) +
+        '" text-anchor="end" font-size="11" fill="' + CHART.axis + '">' +
+        v.toFixed(digits) + '</text>';
     });
+    // THE VOLUME PROFILE, behind everything priced: a bar per price
+    // band from the right edge of the plot, as long as the TICK volume
+    // (MT5's count of price changes, both legs - activity, not
+    // contracts) seen there over the candles shown. The fullest one,
+    // the point of control, darker, with a dotted line across and its
+    // price as a solid tag on the price axis.
+    var profileOff = '';
+    if (opts.profile) {
+      var rows = Math.max(8, Math.min(48, Math.floor((h - top - bottom) / 5)));
+      var vp = volumeProfile(candles, lo, hi, rows);
+      if (vp.length) {
+        var vpMost = 0, poc = null;
+        vp.forEach(function (b) { if (b.v > vpMost) { vpMost = b.v; poc = b; } });
+        var widest = plotW * 0.28;
+        svg += '<g class="cw-vp">';
+        vp.forEach(function (b) {
+          if (!b.v) { return; }
+          var len = b.v / vpMost * widest;
+          var y1 = Y(b.hi), y2 = Y(b.lo);
+          svg += '<rect class="cw-vp-bar' + (b === poc ? ' poc' : '') +
+            '" x="' + (w - right - len).toFixed(1) + '" y="' +
+            (y1 + 0.5).toFixed(1) + '" width="' + len.toFixed(1) +
+            '" height="' + Math.max(1, y2 - y1 - 1).toFixed(1) +
+            '" fill="' + (b === poc ? '#2f6fb0' : '#7fa7cf') +
+            '" opacity="' + (b === poc ? '.45' : '.28') + '"/>';
+        });
+        var pocY = Y((poc.lo + poc.hi) / 2);
+        var pocText = 'POC ' + ((poc.lo + poc.hi) / 2).toFixed(2);
+        var pocW = pocText.length * 6.2 + 8;
+        svg += '<line class="cw-vp-poc" x1="' + left + '" x2="' +
+          (w - right) + '" y1="' + pocY.toFixed(1) + '" y2="' +
+          pocY.toFixed(1) + '" stroke="#2f6fb0" stroke-width="1" ' +
+          'stroke-dasharray="2 3" opacity=".7"/>' +
+          // What the bars measure, said on the chart itself.
+          '<text class="cw-vp-label" x="' + (w - right - 3).toFixed(1) +
+          '" y="' + (top + 10) + '" text-anchor="end" font-size="10" ' +
+          'fill="#2f6fb0">Volume profile: tick volume, both legs</text>' +
+          // ITS PRICE as a tag on the price axis - solid, like the live
+          // price's tag on the right - where no candle can sit on it.
+          '<rect class="cw-vp-tag" x="1" y="' + (pocY - 8).toFixed(1) +
+          '" width="' + pocW.toFixed(1) + '" height="16" rx="2" ' +
+          'fill="#2f6fb0"/>' +
+          '<text x="5" y="' + (pocY + 4).toFixed(1) + '" font-size="11" ' +
+          'font-weight="700" fill="#fff">' + pocText + '</text></g>';
+      } else {
+        // No volume: no profile, and the chart says why - never a
+        // profile made up from something that is not volume.
+        profileOff = '<text class="cw-vp-none" x="' +
+          (w - right - 3).toFixed(1) + '" y="' + (top + 10) +
+          '" text-anchor="end" font-size="10" fill="#6c757d">' +
+          escapeHtml('No volume profile: ' + (opts.profileNote ||
+            'these candles carry no MT5 tick volume')) + '</text>';
+      }
+    }
+    svg += profileOff;
     lines.forEach(function (line) {
       svg += '<line class="' + (line.cls || '') + '" x1="' + left +
         '" x2="' + (w - right) + '" y1="' + Y(line.y).toFixed(1) +
@@ -1428,25 +2328,54 @@
       var yTop = Y(Math.max(c.o, c.c)), yBot = Y(Math.min(c.o, c.c));
       svg += '<g class="cw-candle ' + (up ? 'up' : 'down') +
         (c.beyond ? ' beyond' : '') + '">' +
-        '<line x1="' + x.toFixed(1) + '" x2="' + x.toFixed(1) + '" y1="' +
+        '<line shape-rendering="crispEdges" x1="' + x.toFixed(1) +
+        '" x2="' + x.toFixed(1) + '" y1="' +
         Y(c.h).toFixed(1) + '" y2="' + Y(c.l).toFixed(1) + '" stroke="' +
         colour + '" stroke-width="1"/>' +
-        '<rect x="' + (x - body / 2).toFixed(1) + '" y="' + yTop.toFixed(1) +
+        '<rect shape-rendering="crispEdges" x="' +
+        (x - body / 2).toFixed(1) + '" y="' + yTop.toFixed(1) +
         '" width="' + body.toFixed(1) + '" height="' +
         Math.max(1, yBot - yTop).toFixed(1) + '" fill="' + colour +
         '" stroke="' + (c.beyond ? '#000' : colour) + '"/></g>';
     });
-    // The time along the bottom: five labels evenly across the clock,
-    // the day added where the chart spans more than one.
+    // WHERE IT IS NOW: the last close, as a dotted line across and its
+    // value in a tag in the right margin, just past the newest candle -
+    // never on top of it.
+    var lastC = null;
+    for (var li = candles.length - 1; li >= 0; li--) {
+      if (candles[li]) { lastC = candles[li].c; break; }
+    }
+    if (opts.nowTag && lastC !== null && isFinite(lastC)) {
+      var yl = Y(lastC);
+      var tag = lastC.toFixed(Math.max(digits, opts.nowDigits || 0));
+      var tw = tag.length * 6.6 + 8;
+      var tx = w - right + 2;
+      svg += '<line x1="' + left + '" x2="' + (w - right) + '" y1="' +
+        yl.toFixed(1) + '" y2="' + yl.toFixed(1) + '" stroke="#212529" ' +
+        'stroke-width="1" stroke-dasharray="1 3" opacity=".6"/>' +
+        '<rect class="cw-now-tag" x="' + tx.toFixed(1) + '" y="' +
+        (yl - 8).toFixed(1) + '" width="' + tw.toFixed(1) +
+        '" height="16" rx="2" fill="#212529"/>' +
+        '<text x="' + (tx + 4).toFixed(1) + '" y="' +
+        (yl + 4).toFixed(1) + '" text-anchor="start" font-size="11" ' +
+        'font-weight="700" fill="#fff">' + tag + '</text>';
+    }
+    // The time along the bottom: as many labels as fit - about one per
+    // 95 px with the day, 60 without, between two and five - the day
+    // added where the chart spans more than one.
     if (times.length) {
       var withDay = t1 - t0 > 20 * 3600;
-      [0, 0.25, 0.5, 0.75, 1].forEach(function (f, k) {
-        var anchor = k === 0 ? 'start' : k === 4 ? 'end' : 'middle';
+      var gap = withDay ? 95 : 60;
+      var count = Math.max(2, Math.min(5, Math.floor(plotW / gap) + 1));
+      for (var q = 0; q < count; q++) {
+        var f = q / (count - 1);
+        var anchor = q === 0 ? 'start' : q === count - 1 ? 'end'
+          : 'middle';
         svg += '<text x="' + (left + f * plotW).toFixed(1) + '" y="' +
-          (h - 4) + '" font-size="10" text-anchor="' + anchor + '" fill="' +
-          CHART.text + '">' + chartClock(t0 + f * (t1 - t0), withDay) +
+          (h - 4) + '" font-size="11" text-anchor="' + anchor + '" fill="' +
+          CHART.axis + '">' + chartClock(t0 + f * (t1 - t0), withDay) +
           '</text>';
-      });
+      }
     }
     return {svg: svg + '</svg>',
             geom: {left: left, right: right, top: top, bottom: bottom,
@@ -1621,10 +2550,17 @@
     var zBox = node.querySelector('.cw-z');
     var sBox = node.querySelector('.cw-spread');
     // Only when the data or the room it is drawn in has changed.
-    var stamp = [tf, hist ? hist.at : '', live.at || '',
-                 (live.candles || []).length, zBox.clientWidth,
-                 zBox.clientHeight, sBox.clientWidth,
-                 sBox.clientHeight].join('|');
+    var view = chartView(key);
+    var vpButton = node.querySelector('.cw-vp-toggle');
+    if (vpButton) { vpButton.classList.toggle('on', chartVpOn()); }
+    var stale = !!(hist && hist.ok && hist.at &&
+                   Date.now() - hist.at * 1000 > CHART_STALE_MS);
+    var stamp = [tf, view.shown, view.back, chartVpOn(),
+                 hist ? hist.at : '', stale, state.chartHistNote[id] || '',
+                 live.at || '',
+                 (live.candles || []).length, boxSize(zBox).w,
+                 boxSize(zBox).h, boxSize(sBox).w,
+                 boxSize(sBox).h].join('|');
     if (node.dataset.drawn === stamp) { return; }
     node.dataset.drawn = stamp;
     var note = node.querySelector('.cw-note');
@@ -1650,7 +2586,29 @@
     var entry = hist.entry_z, stop = hist.stop_z;
     var all = withBands(mergeLive(hist.candles, live.candles, seconds,
                                   hist.anchor || 0, hist.at || 0), length);
-    var shown = all.slice(-CHART_SHOWN);
+    // The window the trader has zoomed and scrolled to: `shown`
+    // candles, ending `back` candles before the latest.
+    view.total = all.length;
+    view.shown = Math.min(Math.max(view.shown, CHART_MIN_SHOWN),
+                          Math.max(all.length, CHART_MIN_SHOWN));
+    view.back = Math.max(0, Math.min(view.back, all.length - view.shown));
+    var end = all.length - view.back;
+    var shown = all.slice(Math.max(0, end - view.shown), end);
+    var size = node.querySelector('.cw-size');
+    size.textContent = label + ' \u00b7 ' + shown.length + ' shown' +
+      (view.back ? ' \u00b7 ' + view.back + ' back from now' : '');
+    // An out-of-date history, said in the window: MT5's candles stop at
+    // `hist.at` and only the live ones carry on, so the gap between is
+    // empty - and why the refresh failed, where the engine said.
+    size.classList.toggle('cw-stale', stale);
+    size.title = '';
+    if (stale) {
+      var staleWhy = state.chartHistNote[id];
+      size.textContent += ' \u00b7 \u26a0 MT5 history only to ' +
+        chartClock(hist.at, true) + (staleWhy ? ' - ' + staleWhy
+                                              : ' - refreshing');
+      size.title = size.textContent;
+    }
     // z of each candle against ITS OWN band: where it stood when it
     // was drawn, not against today's. Null where there is no band yet,
     // so the two charts keep the same slots.
@@ -1682,6 +2640,7 @@
     var geom = {z: null, s: null};
     if (zc.some(function (z) { return z; })) {
       var zPlot = svgCandles(zBox, zc, {lines: zLines, digits: 0,
+                                        nowTag: true, nowDigits: 2,
                                         ticks: [-4, -3, -2, -1, 0, 1, 2, 3,
                                                 4], times: times,
                                         seconds: seconds});
@@ -1705,7 +2664,10 @@
                    cls: 'cw-band-entry'});
     }
     var sPlot = svgCandles(sBox, shown, {curves: curves, digits: 4,
-                                         times: times, seconds: seconds});
+                                         nowTag: true, nowDigits: 2,
+                                         times: times, seconds: seconds,
+                                         profile: chartVpOn(),
+                                         profileNote: hist.volume_note});
     sBox.innerHTML = sPlot.svg;
     geom.s = sPlot.geom;
     node._drawn = {shown: shown, zc: zc, geom: geom, entry: entry,
@@ -1723,8 +2685,10 @@
       fmt(Math.min.apply(null, lows), 4);
     node.querySelector('.cw-max').textContent = 'Max: ' +
       fmt(Math.max.apply(null, highs), 4);
-    var last = shown[shown.length - 1];
-    var lastZ = zc[zc.length - 1] ? zc[zc.length - 1].c : null;
+    // NOW is the latest candle, wherever the trader has scrolled to.
+    var last = all[all.length - 1];
+    var lastZ = last.sd === null || last.m === null ? null
+      : (last.c - last.m) / last.sd;
     nowBox.textContent = 'now: z ' + (lastZ === null ? '—'
       : (lastZ > 0 ? '+' : '') + lastZ.toFixed(2)) +
       ' · spread ' + fmt(last.c, 4) +
@@ -1737,18 +2701,84 @@
         : '; the Algo itself reads ' + hist.algo_timeframe_min +
           '-minute candles.') +
       ' Outlined: closed beyond the entry band. Candles from MT5’s ' +
-      'bars, the newest moving live.';
+      'bars, the newest moving live.' +
+      (chartVpOn() ? ' Volume profile (VP): MT5’s TICK volume of both ' +
+        'legs - how many price changes they had at each spread price, ' +
+        'over the candles shown; activity, not contracts or money.' : '') +
+      ' Wheel to zoom, drag to scroll back, double-click for now.';
+    // One line on the window, all of it on hover: in a small window the
+    // charts keep the room.
+    note.title = note.textContent;
+  }
+
+  //: Ladders the trader has COMPACTED: the price ladder and the rail
+  //: folded away, the spread's figures on top and the footer (each
+  //: leg's bid / ask, the position and its P&L) kept. A screen
+  //: preference, remembered in this browser. DISPLAY ONLY: a folded
+  //: ladder has no grid to click, and unfolded it is the same ladder -
+  //: the same rows, the same click, the same command.
+  var COMPACT_KEY = 'mt5trader.compact.v1';
+  state.compact = (function () {
+    try { return JSON.parse(window.localStorage.getItem(COMPACT_KEY)) || {}; }
+    catch (e) { return {}; }
+  })();
+
+  function setCompact(key, on) {
+    if (on) { state.compact[key] = true; } else { delete state.compact[key]; }
+    try {
+      window.localStorage.setItem(COMPACT_KEY, JSON.stringify(state.compact));
+    } catch (e) { /* a preference: never in the way */ }
+  }
+
+  function applyCompact(node, key) {
+    var on = !!state.compact[key];
+    if (on !== node.classList.contains('compact')) {
+      // Folding or unfolding: the height it had belongs to the other
+      // shape. Let it fit its content; a height dragged after this (or
+      // given by Tidy) is kept.
+      node.style.height = '';
+      var id = panelIdOf(node);
+      if (layout[id] && layout[id].h) {
+        layout[id] = Object.assign({}, layout[id]);
+        delete layout[id].h;
+        writeLayout();
+      }
+    }
+    node.classList.toggle('compact', on);
+    var button = node.querySelector('.compact-btn');
+    if (button) {
+      button.classList.toggle('on', on);
+      button.innerHTML = on ? '&#9707;' : '&#9644;';
+    }
   }
 
   function wireLadder(node, key) {
     node.querySelector('.close').addEventListener('click', function () {
       closePanel(panelId('ladder', key));
     });
+    var compact = node.querySelector('.compact-btn');
+    if (compact) {
+      compact.addEventListener('click', function (e) {
+        e.stopPropagation();
+        setCompact(key, !state.compact[key]);
+        applyCompact(node, key);
+      });
+    }
     // The chart: one click opens it, the next closes it.
     node.querySelector('.chart-btn').addEventListener('click', function (e) {
       e.stopPropagation();
       toggleChart(key);
     });
+    // The position calculator, the same way. It works things out; it
+    // sends nothing.
+    var calcButton = node.querySelector('.calc-btn');
+    if (calcButton) {
+      calcButton.addEventListener('click', function (e) {
+        e.stopPropagation();
+        var id = panelId('calc', key);
+        if (calcOpen(key)) { closePanel(id); } else { openPanel(id); }
+      });
+    }
     wireAlgoSwitch(node, key);
     node.querySelector('.order-type').addEventListener('change', function (e) {
       setPair(key, {order_type: e.target.value});
@@ -2538,6 +3568,25 @@
     });
   }
 
+  function settingsFor(key) {
+    /* A pair's settings from its Algo or fair window. The settings live
+     * on the ladder: a ladder the trader closed is opened again first,
+     * rather than a toast asking them to find it. Opening a ladder and
+     * its settings sends nothing. */
+    function ladderEl() {
+      return document.querySelector(
+        '.window.ladder[data-pair="' + cssEscape(key) + '"]');
+    }
+    var ladder = ladderEl();
+    if (!ladder && ((state.snapshot || {}).pairs || {})[key]) {
+      openPanel(panelId('ladder', key));
+      ladder = ladderEl();
+    }
+    if (ladder) { openLadderSettings(ladder, key); return; }
+    var name = (((state.snapshot || {}).pairs || {})[key] || {}).name || key;
+    toast(name + ': its ladder could not be opened - use + to open it');
+  }
+
   function openLadderSettings(node, key) {
     /* THIS ladder's settings, showing what is ACTUALLY IN FORCE.
      *
@@ -2967,7 +4016,7 @@
       (currency ? ' ' + currency : '');
   }
 
-  function fitLadderFloor(node) {
+  function measureLadderFloor(node) {
     /* The ladder's floor, measured on THIS machine.
      *
      * A number typed into the stylesheet is a number measured against
@@ -2977,12 +4026,13 @@
      * what happened, twice.
      *
      * So it is measured: the rail's own children, the chrome above and
-     * below, and nothing else. Written only when it CHANGES, because
-     * this runs on every render.
+     * below, and nothing else. Written (setLadderFloor) only when it
+     * CHANGES, because this runs on every render; measured with every
+     * other ladder's, after all of them are written (flushLayout).
      */
     var rail = node.querySelector('.rail');
     var footer = node.querySelector('.footer');
-    if (!rail || !footer || !rail.children.length) { return; }
+    if (!rail || !footer || !rail.children.length) { return null; }
     // Measured from the first child's top to the last one's bottom, so
     // the gaps AND the margins are in it. Adding up offsetHeight
     // misses margins, and the four pixels that costs is the difference
@@ -3003,6 +4053,10 @@
     var desktop = desktopBox();
     var floor = Math.ceil(need + chrome);
     if (desktop.height) { floor = Math.min(floor, Math.floor(desktop.height)); }
+    return floor;
+  }
+
+  function setLadderFloor(node, floor) {
     if (!floor || node._floor === floor) { return; }
     node._floor = floor;
     node.style.minHeight = floor + 'px';
@@ -3010,6 +4064,7 @@
 
   function renderLadder(key, row) {
     var node = ladderNode(key);
+    applyCompact(node, key);
     var market = row.market || {};
     // The ENGINE holds the lock; the browser only shows it. On the
     // first draw of a pair — a reload, or a second screen — adopt what
@@ -3290,7 +4345,7 @@
     renderLegBook(node, row, market);
     // After the books are in: the floor includes them, and they are the
     // part whose height depends on the symbols' names.
-    fitLadderFloor(node);
+    queueLayout(key, node, 'floor', true);
     return node;
   }
 
@@ -3537,16 +4592,20 @@
       // it — a signal nobody can see is a signal nobody watches. LIVE
       // holding a position asks first what to do with it, and the
       // window stays until the engine says the Algo is off.
-      var row = (state.snapshot.pairs || {})[key] || {};
+      var row = (state.snapshot.pairs || {})[key];
+      if (!row) {
+        // The pair has been deleted: there is no Algo left to switch off
+        // (the engine refuses, "no pair ..."), and the window must still
+        // close. Nothing is sent.
+        closePanel(panelId('algo', key));
+        return;
+      }
       setAlgo(key, row.algo_window ? 'FAIR_SPREAD' : 'NONE');
     });
     node.querySelector('.aw-cog').addEventListener('click', function (e) {
       e.preventDefault();
       e.stopPropagation();
-      var ladder = document.querySelector(
-        '.ladder[data-pair="' + cssEscape(key) + '"]');
-      if (ladder) { openLadderSettings(ladder, key); }
-      else { toast('open the ' + key + ' ladder to reach its settings'); }
+      settingsFor(key);
     });
     node.querySelector('.aw-bt-run').addEventListener('click', function (e) {
       e.preventDefault();
@@ -4691,8 +5750,10 @@
     // Nothing to announce on the first draw, or when only some other
     // cell in the row changed.
     if (was === undefined || was === now) { return; }
-    cell.classList.remove('ticked');
-    void cell.offsetWidth;                    // restart the animation
+    // The cell is NEW - commitRows has just written the row's markup -
+    // so adding the class starts the animation by itself. It used to be
+    // removed and re-added around `void cell.offsetWidth`, which forced
+    // a layout of the whole desk for every size that moved.
     cell.classList.add('ticked');
   }
 
@@ -4926,7 +5987,56 @@
     });
     commitRows(body, out);
 
-    if (shouldRecentre(key, node, market)) { centreOnMid(node, key, market); }
+    queueLayout(key, node, 'market', market);
+  }
+
+  /* Two things a ladder does after its redraw READ the layout: its
+   * floor (how tall the rail and books came out) and whether it should
+   * recentre (where its mid row is, how tall the grid is). Asked
+   * straight after that ladder was written, each read forced a layout
+   * of the whole desk - twice per ladder per poll, on top of every
+   * other window. During a redraw the questions wait until every
+   * window has been written and are then asked together, every read
+   * before any write: one layout for all of them. Outside a redraw (a
+   * size typed into one ladder) they are answered at once, as before.
+   * Display only: a click is keyed by its row's PRICE, never by where
+   * the row sits, and all of this runs inside the one redraw. */
+  var layoutQueue = {};
+  var layoutBatch = 0;
+
+  function queueLayout(key, node, what, value) {
+    var item = layoutQueue[key];
+    if (!item || item.node !== node) {
+      item = layoutQueue[key] = {node: node};
+    }
+    item[what] = value;
+    if (!layoutBatch) { flushLayout(); }
+  }
+
+  function flushLayout() {
+    var queued = layoutQueue;
+    layoutQueue = {};
+    var keys = Object.keys(queued).filter(function (key) {
+      return queued[key].node.isConnected;
+    });
+    // Every read first ...
+    var floors = {};
+    var due = [];
+    keys.forEach(function (key) {
+      var item = queued[key];
+      if (item.floor) { floors[key] = measureLadderFloor(item.node); }
+      if (item.market && shouldRecentre(key, item.node, item.market)) {
+        due.push(key);
+      }
+    });
+    // ... then the writes. A scroll does not dirty the layout, so the
+    // centring reads stay free; the floors go last.
+    due.forEach(function (key) {
+      centreOnMid(queued[key].node, key, queued[key].market);
+    });
+    keys.forEach(function (key) {
+      if (queued[key].floor) { setLadderFloor(queued[key].node, floors[key]); }
+    });
   }
 
   //: How long the ladder leaves a hand-scrolled window alone before it
@@ -8207,6 +9317,16 @@
   }
 
   function render() {
+    layoutBatch += 1;
+    try {
+      renderDesk();
+    } finally {
+      layoutBatch -= 1;
+      if (!layoutBatch) { flushLayout(); }
+    }
+  }
+
+  function renderDesk() {
     // Not while a window is being dragged. The whole screen is rebuilt
     // three times a second, and doing that under the pointer is what
     // made a window judder and lag behind the cursor. The drag is short
@@ -8253,6 +9373,11 @@
       if (ladderBox) {
         ladderBox.classList.toggle('on', !!wanted[chartId]);
       }
+      var calcId = panelId('calc', key);
+      if (wanted[calcId]) { renderCalcWindow(key, snapshot.pairs[key]); }
+      var calcBox = document.querySelector(
+        '.ladder[data-pair="' + cssEscape(key) + '"] .calc-btn');
+      if (calcBox) { calcBox.classList.toggle('on', !!wanted[calcId]); }
       var algoId = panelId('algo', key);
       if (snapshot.pairs[key].algo_on) {
         if (state.open.indexOf(algoId) < 0 && !state.closed[algoId]) {
@@ -8297,7 +9422,7 @@
   // it back where it was. Per panel, kept across redraws. Display only.
 
   //: The windows that can be maximized, by the class they carry.
-  var MAXIMIZABLE = ['monitor', 'chartwin'];
+  var MAXIMIZABLE = ['monitor', 'chartwin', 'calcwin', 'settings'];
 
   function canMaximize(node) {
     return MAXIMIZABLE.some(function (cls) {
@@ -8340,6 +9465,8 @@
     applyMaximized(node);
     // Charts draw at the size of their box: redraw at the new one.
     if (node.classList.contains('chartwin')) {
+      Array.prototype.forEach.call(node.querySelectorAll('.cw-z, .cw-spread'),
+        function (box) { box._room = null; });
       node.dataset.drawn = '';
       chartRedraw(node.dataset.pair);
     }
@@ -8483,6 +9610,7 @@
         : parts[0] === 'algo' ? pairName + ' · Algo'
           : parts[0] === 'fair' ? pairName + ' · Fair'
           : parts[0] === 'chart' ? pairName + ' · Chart'
+          : parts[0] === 'calc' ? pairName + ' · Calc'
             : parts[0] === 'grid' ? 'Market Grid'
               : parts[0] === 'settings' ? 'Exchanges' : 'Positions';
       var badge = '';
@@ -8491,8 +9619,12 @@
         var working = (row.working_buys || 0) + (row.working_sells || 0);
         if (working) { badge = '<span class="badge">' + working + '</span>'; }
       }
+      // The label in its own span, so a long one is cut with "…" on
+      // ONE line - the whole of it on hover.
       html += '<button class="tab' + (state.active === id ? ' on' : '') +
-        '" data-panel="' + id + '">' + label + badge + '</button>';
+        '" data-panel="' + id + '" title="' + escapeHtml(label) + '">' +
+        '<span class="tab-label">' + escapeHtml(label) + '</span>' + badge +
+        '</button>';
     });
     el('tabs').innerHTML = html;
   }
@@ -8587,9 +9719,82 @@
 
   // -- polling -------------------------------------------------------------
 
+  var pollTimer = null;
+  var pollBusy = false;
+  var pollGeneration = 0;
+
+  function schedulePoll(ms) {
+    if (pollTimer) { window.clearTimeout(pollTimer); }
+    pollTimer = window.setTimeout(poll, ms);
+  }
+
+  // How long to wait after a poll that took `spent` ms to draw: never
+  // less than REFRESH_MS, longer when the redraw is slow,
+  // so the page always has idle time between redraws.
+  function nextWait(spent, hidden) {
+    if (hidden) { return HIDDEN_MS; }
+    return Math.min(MAX_WAIT_MS, Math.max(REFRESH_MS, spent * BUSY_FACTOR));
+  }
+
   function poll() {
-    fetch('/api/status').then(function (r) { return r.json(); })
+    // This timer has fired: its id is spent, and clearing a spent id
+    // later could clear somebody else's timer if the browser reuses it.
+    pollTimer = null;
+    if (pollBusy) { return; }
+    pollBusy = true;
+    pollGeneration += 1;
+    var mine = pollGeneration;
+    var spent = 0;
+    var hidden = document.hidden;
+    // A request that never answers must not freeze the screen: with one
+    // poll at a time, a hung one would be the LAST one. It is abandoned
+    // after POLL_TIMEOUT_MS and the next poll asks again.
+    var abort = typeof AbortController === 'function'
+      ? new AbortController() : null;
+    var guard = window.setTimeout(function () {
+      if (abort) { abort.abort(); }
+      // ...and whatever happens to that request, the screen carries on:
+      // an answer that turns up after this is ignored.
+      if (mine === pollGeneration && pollBusy) {
+        pollBusy = false;
+        pollGeneration += 1;
+        schedulePoll(REFRESH_MS);
+      }
+    }, POLL_TIMEOUT_MS);
+    var asked;
+    try {
+      asked = fetch('/api/status', abort
+        ? {cache: 'no-store', signal: abort.signal} : {cache: 'no-store'});
+    } catch (e) {
+      asked = Promise.reject(e);
+    }
+    Promise.resolve(asked)
+      .then(function (r) { return r.json(); })
       .then(function (snapshot) {
+        if (mine !== pollGeneration) { return; }    // abandoned: too late
+        // The DRAWING is what is timed: waiting on the network leaves
+        // the page idle, and is no reason to wait longer for the next.
+        var began = window.performance.now();
+        try { applySnapshot(snapshot, hidden); }
+        finally { spent = window.performance.now() - began; }
+      })
+      .catch(function (error) {
+        if (mine !== pollGeneration) { return; }
+        el('engine-banner').textContent =
+          'the web process is not answering: ' + error.message;
+        el('engine-banner').classList.remove('hidden');
+      })
+      .then(function () {
+        window.clearTimeout(guard);
+        if (mine !== pollGeneration) { return; }
+        pollBusy = false;
+        state.pollSpentMs = Math.round(spent);
+        schedulePoll(nextWait(spent, document.hidden));
+      });
+  }
+
+  function applySnapshot(snapshot, hidden) {
+    {
         state.snapshot = snapshot;
         // The server is the authority on this. The overlay follows what
         // it says and never decides for itself - a browser that thought
@@ -8630,6 +9835,7 @@
           }
         });
         if (first) { state.active = state.open[0]; }
+        restoreOpenTools(snapshot);
         // Redraw the PANELS only when the coordinator has actually
         // published something new. `at` is its own publish clock, so a
         // stalled or restarting engine — the state this screen is in
@@ -8647,6 +9853,8 @@
           sound('filled');
         }
         state.positionCount = positions;
+        // A hidden tab draws nothing: the next visible poll draws it all.
+        if (hidden) { return; }
         var published = snapshot.at !== state.lastAt;
         state.lastAt = snapshot.at;
         if (published || state.pending.length) {
@@ -8654,12 +9862,7 @@
         } else {
           renderStatusLine();
         }
-      })
-      .catch(function (error) {
-        el('engine-banner').textContent =
-          'the web process is not answering: ' + error.message;
-        el('engine-banner').classList.remove('hidden');
-      });
+    }
   }
 
   function start() {
@@ -8866,8 +10069,13 @@
     el('tidy').addEventListener('click', function (e) {
       if (e.shiftKey) { tidyWindows(); render(); } else { tileWindows(); }
     });
+    loadLayoutFromDesk();
     poll();
-    window.setInterval(poll, REFRESH_MS);
+    // Coming back to the tab draws at once instead of waiting out the
+    // slow hidden-tab poll.
+    document.addEventListener('visibilitychange', function () {
+      if (!document.hidden) { state.lastAt = null; schedulePoll(0); }
+    });
   }
 
   if (document.readyState === 'loading') {
@@ -8906,6 +10114,11 @@
     sizingMarket: sizingMarket, sizingSheetHtml: sizingSheetHtml,
     showFairWindow: showFairWindow, setAlgo: setAlgo,
     toastOutcome: toastOutcome,
-    legExpiryHtml: legExpiryHtml, expiryBadge: expiryBadge
+    legExpiryHtml: legExpiryHtml, expiryBadge: expiryBadge,
+    volumeProfile: volumeProfile,
+    calcPosition: calcPosition, calcContext: calcContext,
+    nextWait: nextWait, REFRESH_MS: REFRESH_MS,
+    renderLadder: renderLadder, tileRight: tileRight, planRight: planRight,
+    TILE_CHART_MIN_H: TILE_CHART_MIN_H, snapTo: snapTo
   };
 })();

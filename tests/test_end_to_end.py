@@ -338,15 +338,17 @@ def test_a_click_away_from_the_touch_rests_instead_of_being_refused(
             '.ladder .grid tbody tr td.' + buys);
         cells[cells.length - 1].click();
     }""")
-    page.wait_for_selector('.toast', timeout=8000)
+    # Its OWN toast: near a session open a "New York opens in 6m" toast
+    # can already be on screen, and the first .toast would be that one.
+    toast = page.locator('.toast', has_text='away from the market')
+    toast.first.wait_for(timeout=8000)
 
-    assert 'away from the market' in page.text_content('.toast')
-    assert 'working order' in page.text_content('.toast')
+    assert 'working order' in toast.first.text_content()
     # Nothing was sent to either broker: it is resting in the book.
     assert len(desk.brokers['spot'].sent) == before
     desk.wait_for(lambda: desk.coordinator.book.orders('XAUUSD_|GC1226'),
                   'the click never became a working order')
-    page.click('.toast')
+    toast.first.click()
     desk.send('cancel_where', {'pair': 'XAUUSD_|GC1226'})
     desk.wait_for(lambda: not desk.coordinator.book.orders('XAUUSD_|GC1226'),
                   'the working order was never pulled')
