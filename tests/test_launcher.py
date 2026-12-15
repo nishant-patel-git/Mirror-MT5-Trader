@@ -401,3 +401,71 @@ def test_the_launcher_says_when_it_is_the_one_opening_a_window():
     assert "print('[launcher] opening the screen now')" in source
     assert source.index('opening the screen now') < \
         source.index('appwindow.open_window(url)')
+
+
+# --- Auto restart -------------------------------------------------------
+#
+#     The launcher falling over while the desk is up exits CRASHED, and
+#     START-TRADING.bat starts it again on that code ONLY: a refused
+#     second copy (1) or a Ctrl+C (0) must never loop. The restart is a
+#     whole new start, so every ladder's LIVE is OFF again
+#     (tests/test_algo_desk.py: a restart comes back OFF).
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _run_loop_raising(workdir, monkeypatch, error):
+    calls = []
+    stopped = []
+
+    def check(path):
+        calls.append(path)
+        raise error
+    monkeypatch.setattr(start, 'check_config', check)
+    monkeypatch.setattr(start.Engine, 'stop',
+                        lambda self, why: stopped.append(why))
+    monkeypatch.setattr(sys, 'argv', ['start.py', '--no-web',
+                                      '--no-browser'])
+    code = start.main()
+    assert calls, 'the supervising loop never ran'
+    assert stopped, 'the engine was not stopped cleanly first'
+    return code
+
+
+def test_a_launcher_that_falls_over_while_running_exits_crashed(
+        workdir, monkeypatch):
+    code = _run_loop_raising(workdir, monkeypatch, RuntimeError('boom'))
+    assert code == start.CRASHED == 75
+
+
+def test_CONTROL_a_ctrl_c_is_a_stop_not_a_crash(workdir, monkeypatch):
+    code = _run_loop_raising(workdir, monkeypatch, KeyboardInterrupt())
+    assert code in (0, None)
+
+
+def test_the_batch_starts_the_desk_again_only_on_crashed():
+    text = (ROOT / 'START-TRADING.bat').read_text(encoding='utf-8')
+    run = text.index(':run_desk')
+    branch = text.index('if errorlevel 75 if not errorlevel 76', run)
+    assert text.index('start.py --config config.json', run) < branch
+    assert 'goto run_desk' in text[branch:branch + 600]
+    # The connection check and the safety tests come before the loop:
+    # a start never skips them, and the restart of the same build does
+    # not re-run them.
+    assert text.index('-m pytest tests -q') < run
+    assert text.index('deploy\\preflight.py') < run
+
+
+def test_auto_restart_on_and_off_touch_only_the_users_startup_entry():
+    on = (ROOT / 'AUTO-RESTART-ON.bat').read_text(encoding='utf-8')
+    off = (ROOT / 'AUTO-RESTART-OFF.bat').read_text(encoding='utf-8')
+    entry = r'Programs\Startup'
+    assert entry in on and entry in off
+    assert 'START-TRADING.bat' in on      # the same start, tests first
+    assert 'MT5-Trader.cmd' in on and 'MT5-Trader.cmd' in off
+    for text in (on, off):
+        assert text.isascii()              # plain ASCII, like the launcher
+        lowered = text.lower()
+        for word in ('schtasks', 'reg add', 'runas', 'password', 'live'
+                     ' on', 'start.py'):
+            assert word not in lowered, word

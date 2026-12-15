@@ -208,7 +208,10 @@ body {
   flex: 1 1 auto;
   min-height: 0;
   overflow-x: auto;
-  overflow-y: hidden;
+  /* The desk scrolls DOWN as well as across: a window placed below the
+   * fold (a chart under a ladder) is reached by scrolling, never cut
+   * off. */
+  overflow-y: auto;
 }
 
 .window {
@@ -1818,12 +1821,21 @@ td.bid.ticked, td.ask.ticked { animation: size-tick 320ms ease-out; }
  * one-click market entry caught it within the minute. */
 .ladder-settings[hidden] { display: none !important; }
 .ladder-settings {
-  position: absolute;
-  top: 22px;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  z-index: 6;
+  /* Its own panel over the desk, not squeezed inside the ladder: a
+   * ladder is 390px wide and a compact one a few lines tall. Resizable
+   * from its corner. */
+  position: fixed;
+  top: 8vh;
+  left: max(8px, calc(50vw - 430px));
+  width: min(860px, 94vw);
+  height: 80vh;
+  min-width: 360px;
+  min-height: 240px;
+  resize: both;
+  overflow: hidden;
+  box-shadow: 0 10px 40px rgba(0, 0, 0, .35);
+  border: 1px solid var(--frame-line);
+  z-index: 900;
   display: flex;
   flex-direction: column;
   background: var(--panel, #f2f1ec);
@@ -1982,6 +1994,17 @@ td.bid.ticked, td.ask.ticked { animation: size-tick 320ms ease-out; }
  * against, and a rail that fits by 4px in one place scrolls in the
  * other. `fitLadderFloor` writes the measured number over this. */
 .window.ladder { min-height: 420px; }
+/* COMPACT: the spread figures on top, the footer (each leg's bid / ask,
+ * the position and its P&L) below, nothing between - the price ladder
+ * and the order rail are folded away. It fits its content when folded;
+ * a height dragged from the corner (or given by Tidy) is kept. */
+.window.ladder.compact {
+  min-height: 0 !important;
+  height: auto;
+}
+.window.ladder.compact .body,
+.window.ladder.compact .algo-lock { display: none !important; }
+.window.ladder .compact-btn.on { background: #2563eb; color: #fff; }
 
 /* The Algo LIVE, said in the title bar. It changes who may trade this
  * ladder, so it is not something to discover by opening a panel. */
@@ -2051,6 +2074,24 @@ td.bid.ticked, td.ask.ticked { animation: size-tick 320ms ease-out; }
   max-width: 420px;
 }
 .window.algowin .aw-body { padding: 0; background: #fff; }
+/* The Algo window scrolls inside itself: a thin bar on the right of its
+ * body, the title bar fixed above it, so the backtest and the last
+ * order at the bottom are always reachable however short the window -
+ * and it is never taller than the screen. */
+.window.algowin .aw-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: #9aa3ad transparent;
+}
+.window.algowin .aw-body::-webkit-scrollbar { width: 6px; }
+.window.algowin .aw-body::-webkit-scrollbar-thumb {
+  background: #9aa3ad; border-radius: 3px;
+}
+.window.algowin .aw-body::-webkit-scrollbar-track { background: transparent; }
+.window.algowin { max-height: calc(100vh - 70px); }
 .window.algowin .aw-mode {
   font: 700 10px var(--font);
   padding: 0 5px;
@@ -2318,11 +2359,11 @@ td.bid.ticked, td.ask.ticked { animation: size-tick 320ms ease-out; }
 /* The ladder's Chart button: lit while its chart is open. Styled like
  * the Algo switch beside it, and never allowed to push the window's own
  * buttons onto a second line. */
-.window.ladder .chart-btn { font: 700 10px var(--font); padding: 0 6px;
+.window.ladder .chart-btn, .window.ladder .calc-btn { font: 700 10px var(--font); padding: 0 6px;
   margin-left: 4px; border: 1px solid rgba(0, 0, 0, .25); border-radius: 2px;
   background: var(--chrome); cursor: pointer; white-space: nowrap;
   flex-shrink: 0; }
-.window.ladder .chart-btn.on { background: #0d6efd; color: #fff;
+.window.ladder .chart-btn.on, .window.ladder .calc-btn.on { background: #0d6efd; color: #fff;
   border-color: #0d6efd; }
 
 /* The Algo window's legs: each one's account number and broker, small,
@@ -2589,3 +2630,100 @@ td.bid.ticked, td.ask.ticked { animation: size-tick 320ms ease-out; }
 .rail .qty-unit-row select { font-size: 11px; }
 .rail .buy-touch .qty-money, .rail .sell-touch .qty-money {
   display: block; font-size: 10px; font-weight: 400; opacity: .9; }
+
+/* -- the chart: zoom, scale, volume profile (from Stat_Arb_W3) -------- */
+
+/* The chart's zoom buttons, and a hand while a chart is dragged (the
+ * crosshair otherwise, for the hover readout). */
+.window.chartwin .cw-zoom { display: inline-flex; gap: 2px; }
+.window.chartwin .cw-zoom button {
+  min-width: 22px; padding: 0 4px; font-weight: 700; cursor: pointer;
+}
+.window.chartwin .cw-plot.dragging { cursor: grabbing; user-select: none; }
+
+/* A chart window dragged small SCALES: the two charts share the height
+ * there is (no minimum that adds up to more than the window), the bar
+ * and the headings wrap rather than push the frame out, and the note
+ * underneath gives way first. */
+.window.chartwin .cw-body { overflow: hidden; }
+.window.chartwin .cw-card { min-height: 0; min-width: 0; }
+.window.chartwin .cw-plot { min-height: 50px; }
+.window.chartwin .cw-bar { flex-wrap: wrap; row-gap: 2px; }
+.window.chartwin .cw-head { flex-wrap: wrap; column-gap: 6px; }
+.window.chartwin .cw-note { flex: 0 0 auto; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; }
+/* An out-of-date history: said in red beside the timeframe, cut with
+ * "..." in a narrow window (all of it on hover). */
+.window.chartwin .cw-size.cw-stale { color: #dc3545; font-weight: 600;
+  min-width: 0; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; }
+
+/* The volume profile switch on a chart window: lit while it is on. */
+.window.chartwin .cw-vp-toggle { padding: 0 6px; font-weight: 700;
+  cursor: pointer; margin-left: 4px; }
+.window.chartwin .cw-vp-toggle.on { background: #2f6fb0; color: #fff;
+  border-color: #1f4f80; }
+.window.chartwin .cw-vp { pointer-events: none; }
+
+/* THE TASKBAR, one line high whatever is open: every button on one
+ * line, all the same height and centred. A long window name is cut
+ * with "..." (all of it on hover) and the tabs give way before the
+ * buttons on the right, which never shrink. */
+#taskbar { min-width: 0; }
+#tabs { flex: 1 1 auto; min-width: 0; overflow: hidden; align-items: center; }
+#taskbar .tab, #taskbar .link, #taskbar .kill {
+  box-sizing: border-box; height: 22px; line-height: 16px;
+  white-space: nowrap; display: inline-flex; align-items: center;
+}
+#tabs .tab { flex: 0 1 auto; min-width: 48px; max-width: 220px; }
+#tabs .tab .tab-label {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  min-width: 0;
+}
+#tabs .tab .badge { flex: 0 0 auto; }
+#taskbar .plus { flex: 0 0 auto; }
+.taskbar-right { flex: 0 0 auto; white-space: nowrap; }
+.taskbar-right .stat { white-space: nowrap; }
+
+/* THE POSITION CALCULATOR: inputs in two columns above, the figures
+ * they come to below. */
+.window.calcwin { width: 440px; }
+.window.calcwin .pc-body { padding: 6px 8px; overflow: auto;
+  font-size: 11px; background: #fff; flex: 1 1 auto; min-height: 0; }
+.window.calcwin .pc-form { display: grid; grid-template-columns: 1fr 1fr;
+  gap: 4px 10px; }
+.window.calcwin .pc-form label { display: flex; align-items: center;
+  justify-content: space-between; gap: 6px; min-width: 0; }
+.window.calcwin .pc-form label > span:first-child { color: #6c757d;
+  white-space: nowrap; }
+.window.calcwin .pc-form input, .window.calcwin .pc-form select {
+  font: 11px var(--font); width: 92px; min-width: 0; }
+.window.calcwin .pc-out { margin-top: 8px; }
+.window.calcwin .pc-head { font-weight: 700; text-transform: uppercase;
+  font-size: 10px; color: #6c757d; margin: 6px 0 2px;
+  border-bottom: 1px solid rgba(0, 0, 0, .12); }
+.window.calcwin .pc-grid { display: grid; grid-template-columns: 1fr 1fr;
+  gap: 1px 10px; }
+.window.calcwin .pc-kv { display: flex; justify-content: space-between;
+  gap: 6px; }
+.window.calcwin .pc-kv > span { color: #6c757d; white-space: nowrap; }
+.window.calcwin .pc-kv > b { font: 700 11px var(--mono); text-align: right; }
+.window.calcwin .pc-kv > b small { font-weight: 400; color: #6c757d; }
+.window.calcwin .pc-kv > b.up { color: #2e9e4f; }
+.window.calcwin .pc-kv > b.down { color: #c0392b; }
+.window.calcwin .pc-kv.wide { grid-column: 1 / -1; }
+.window.calcwin .pc-note { margin-top: 6px; font-size: 10px; }
+
+/* The ladder's title bar carries the Chart, Calc and Compact buttons
+ * too. The window's own buttons (compact, settings, close) never go off
+ * its edge; the pair's NAME keeps room for itself; the route (the
+ * accounts, in the rail and the tooltip too) gives way first, then the
+ * LIMIT / DAY badge (the rail's two selects say the same). */
+.window.ladder .titlebar .title { flex: 0 1 auto; min-width: 40px; }
+.window.ladder .titlebar .route { flex: 0 100 auto; min-width: 0; }
+.window.ladder .titlebar .mode-badge { flex: 0 10 auto; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; }
+.window.ladder .titlebar .swatch { flex-shrink: 0; }
+.window.ladder .titlebar .winbtns { flex-shrink: 0; }
+.window.ladder .chart-btn, .window.ladder .calc-btn { padding: 0 4px;
+  margin-left: 0; }

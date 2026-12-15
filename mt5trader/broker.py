@@ -454,6 +454,9 @@ class BrokerSession:
         spread and the symbol's point, so the bid-priced close can be
         moved to a mid by the caller.
 
+        Each row: time, open, close, spread, point, tick_volume,
+        real_volume.
+
         `time` is the BROKER's wall clock encoded as an epoch, exactly
         as a deal's is (see `server_time_offset_sec`): the caller moves
         it to UTC with the measured offset. None — not [] — when the
@@ -478,8 +481,21 @@ class BrokerSession:
             return None
         info = self.symbol_info(symbol)
         point = float(getattr(info, 'point', 0.0) or 0.0)
-        return [{'time': int(row['time']), 'close': float(row['close']),
-                 'spread': int(row['spread']), 'point': point}
+        names = getattr(getattr(raw, 'dtype', None), 'names', None) or ()
+
+        def field(row, name, kind):
+            # A field the terminal did not send is UNKNOWN (None), never 0.
+            return kind(row[name]) if name in names else None
+        # The OPEN too (bid-priced, like the close), so a chart candle
+        # opens where its first finer bar opened; and the bar's TICK
+        # volume - how many price changes MT5 counted in it, which is
+        # activity, not contracts or money. real_volume is carried as
+        # the terminal gives it; on CFDs it is usually 0.
+        return [{'time': int(row['time']), 'open': field(row, 'open', float),
+                 'close': float(row['close']),
+                 'spread': int(row['spread']), 'point': point,
+                 'tick_volume': field(row, 'tick_volume', int),
+                 'real_volume': field(row, 'real_volume', int)}
                 for row in raw]
 
     def session_stats(self, symbol):

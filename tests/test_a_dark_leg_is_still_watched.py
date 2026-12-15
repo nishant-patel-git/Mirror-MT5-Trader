@@ -339,12 +339,33 @@ def test_going_dark_is_logged_at_CRITICAL_and_re_subscribes_itself(
     original = coordinator.refresh_feed
     coordinator.refresh_feed = lambda key: tried.append(key) or original(key)
 
+    # Past the first seconds after the start, when a leg that has not
+    # sent its first price yet is not a fault (the test below).
+    coordinator._started_clock -= 60.0
     go_dark(legs, 'acct_a')
     with caplog.at_level(logging.CRITICAL):
         coordinator.poll_once()
 
     assert tried == [pair.key]
     assert any('XAUUSD_' in line for line in shouted(caplog))
+
+
+def test_a_leg_with_no_first_price_yet_just_after_start_is_not_shouted(
+        engine, pair, legs, caplog):
+    """In the first seconds after a start a leg has simply not sent its
+    first price: the screen says so and the pair is watched (DARK), but
+    it is no CRITICAL line and no re-subscribe. The control is the test
+    above: past those seconds it is both."""
+    coordinator = engine
+    tried = []
+    original = coordinator.refresh_feed
+    coordinator.refresh_feed = lambda key: tried.append(key) or original(key)
+    go_dark(legs, 'acct_a')
+    with caplog.at_level(logging.CRITICAL):
+        coordinator.poll_once()
+    assert tried == []
+    assert shouted(caplog) == []
+    assert coordinator.snapshot()['pairs'][pair.key]['dark_reason']
 
 
 def test_CONTROL_a_lit_pair_neither_shouts_nor_re_subscribes(engine, pair,

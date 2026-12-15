@@ -261,3 +261,186 @@ def test_the_route_serves_a_written_history_and_says_when_there_is_none(
     assert body['ok'] and len(body['candles']) == 1
     assert client.get('/api/chart_history/A|B?tf=240').get_json() == \
         {'ok': False, 'missing': True}
+
+
+# -- from Stat_Arb_W3: opens, volume, and a history that is honest about
+# -- being written ---------------------------------------------------------
+
+
+def vbar(stamp, open_, close, ticks=None, spread=0, point=0.01):
+    out = {'time': stamp, 'open': open_, 'close': close, 'spread': spread,
+           'point': point}
+    if ticks is not None:
+        out['tick_volume'] = ticks
+    return out
+
+
+def test_a_candle_opens_at_its_start_when_the_bars_carry_opens():
+    """MT5's bars carry an OPEN. A 15-minute candle from three 5-minute
+    bars used to open at the first one's CLOSE - five minutes late - and
+    to miss every open from its high and low."""
+    a = [vbar(300 * i, 100.0, 100.0) for i in range(3)]
+    b = [vbar(0, 104.0, 92.0), vbar(300, 92.0, 101.0),
+         vbar(600, 101.0, 103.0)]
+    [candle] = bands.spread_ohlc(a, b, 1.0, 300, 900, 0, 0)
+    assert candle['o'] == pytest.approx(4.0)        # not -8, the first close
+    assert candle['h'] == pytest.approx(4.0)
+    assert candle['l'] == pytest.approx(-8.0)
+    assert candle['c'] == pytest.approx(3.0)
+    # Control: the same bars without an open open at the first close.
+    for bar_ in a + b:
+        bar_.pop('open')
+    [candle] = bands.spread_ohlc(a, b, 1.0, 300, 900, 0, 0)
+    assert candle['o'] == pytest.approx(-8.0)
+
+
+def test_an_open_is_moved_to_the_mid_like_the_close():
+    """MT5 bars are BID-priced; the close is moved half the bar's spread
+    up to a mid, and the open must be too, or every candle opens half a
+    spread low."""
+    a = [vbar(0, 100.0, 100.0, spread=20, point=0.01)]     # +0.10 mid
+    b = [vbar(0, 105.0, 105.0, spread=40, point=0.01)]     # +0.20 mid
+    [candle] = bands.spread_ohlc(a, b, 1.0, 60, 900, 0, 0)
+    assert candle['o'] == pytest.approx(candle['c']) == pytest.approx(5.1)
+
+
+def test_a_candle_carries_both_legs_tick_volume_at_its_prices():
+    """VOLUME PROFILE: a spread has no volume of its own, and a CFD's
+    real_volume is usually 0, so each candle carries both legs' MT5 TICK
+    volume - activity - in total and per finer bar at that bar's spread."""
+    a = [vbar(300 * i, 100.0, 100.0, ticks=100) for i in range(3)]
+    b = [vbar(0, 104.0, 92.0, ticks=50), vbar(300, 92.0, 101.0, ticks=70),
+         vbar(600, 101.0, 103.0, ticks=30)]
+    [candle] = bands.spread_ohlc(a, b, 1.0, 300, 900, 0, 0)
+    assert candle['v'] == pytest.approx(450.0)
+    assert candle['f'] == [[pytest.approx(-8.0), 150.0],
+                           [pytest.approx(1.0), 170.0],
+                           [pytest.approx(3.0), 130.0]]
+
+
+def test_bars_without_tick_volume_give_candles_without_it():
+    """Unmeasured is not zero: no volume field, no `v` and no `f` - the
+    chart then shows no profile at all, and says why."""
+    a = [bar(60 * i, 100.0) for i in range(3)]
+    b = [bar(60 * i, 105.0) for i in range(3)]
+    [candle] = bands.spread_ohlc(a, b, 1.0, 60, 900, 0, 0)
+    assert 'v' not in candle and 'f' not in candle
+    # One leg with volume is not enough: a spread needs both.
+    a = [vbar(60 * i, 100.0, 100.0, ticks=9) for i in range(3)]
+    [candle] = bands.spread_ohlc(a, b, 1.0, 60, 900, 0, 0)
+    assert 'v' not in candle and 'f' not in candle
+
+
+def test_the_history_names_its_volume_and_says_when_a_leg_has_none(
+        engine, pair, legs, tmp_path):
+    answer = engine.chart_history(pair.key, 15)
+    assert answer['ok'], answer
+    body = json.loads((tmp_path / 'chart_history.json')
+                      .read_text(encoding='utf-8'))[pair.key + '#15']
+    assert body['volume_measure'] == 'tick'
+    # The fixture's bars carry no tick volume: said, by leg and symbol.
+    assert 'leg A (XAUUSD_)' in body['volume_note']
+    assert 'leg B (GC1226)' in body['volume_note']
+    assert not any('f' in c for c in body['candles'])
+    # Control: with tick volume on both legs, there is a profile and no
+    # note.
+    for symbol, leg in (('XAUUSD_', 'acct_a'), ('GC1226', 'acct_b')):
+        for b in legs[leg].broker.bars[symbol]:
+            b['tick_volume'] = 12
+    engine.clock.now += 301
+    assert engine.chart_history(pair.key, 15)['ok']
+    body = json.loads((tmp_path / 'chart_history.json')
+                      .read_text(encoding='utf-8'))[pair.key + '#15']
+    assert body['volume_note'] is None
+    assert any(c.get('f') for c in body['candles'])
+    assert all(c['v'] == sum(q for _, q in c['f'])
+               for c in body['candles'] if 'f' in c)
+
+
+def test_a_chart_reads_enough_history_to_zoom_out_to(engine, pair, legs):
+    """400 candles, plus the bands' warm-up before them."""
+    engine.chart_history(pair.key, 15)
+    asked = legs['acct_a'].broker.rates_asked[-1]
+    assert asked[2] == (Coordinator.CHART_CANDLES + 20 * 5) * 15
+    assert Coordinator.CHART_CANDLES == 400
+
+
+def test_two_chart_histories_at_once_do_not_share_a_tmp_file(engine, pair,
+                                                              tmp_path):
+    """Two chart windows asking in the same second used to write ONE tmp
+    name; the first rename took it and the second failed with WinError 2
+    - its chart never read. Each write now has a tmp of its own."""
+    import threading
+    errors = []
+
+    def ask(tf):
+        try:
+            answer = engine.chart_history(pair.key, tf)
+            if not answer['ok']:
+                errors.append(answer)
+        except Exception as e:                       # the old failure
+            errors.append(e)
+    threads = [threading.Thread(target=ask, args=(tf,))
+               for tf in (15, 60, 240, 15, 60, 240)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    assert not [p for p in tmp_path.iterdir() if p.name.endswith('.tmp')]
+
+
+def test_a_history_that_could_not_be_written_is_not_kept_or_called_done(
+        engine, pair, tmp_path, monkeypatch, caplog):
+    """The screen reads the history from a file. When the write failed
+    the engine still held the candles and answered from them for five
+    minutes, 'done', while the screen drew the OLD file: a chart frozen
+    hours back with nothing said. Now it says why, logs it, and the next
+    ask reads MT5 again."""
+    from mt5trader import atomicfile
+    monkeypatch.setattr(atomicfile, 'replace', lambda tmp, path: False)
+    answer = engine.chart_history(pair.key, 15)
+    assert answer['ok'] is False
+    assert 'could not be written' in answer['reason']
+    assert 'no fresh history' in caplog.text
+    assert not engine._chart_history                     # not kept
+    assert not [p for p in tmp_path.iterdir() if p.name.endswith('.tmp')]
+    # Control: once it can be written, it is.
+    monkeypatch.undo()
+    assert engine.chart_history(pair.key, 15)['ok'] is True
+
+
+def test_mt5_bars_carry_their_open_and_tick_volume(monkeypatch):
+    """`copy_rates_from_pos` gives a structured array with open and
+    tick_volume (and real_volume, usually 0 on a CFD). They are carried
+    as given; a field the terminal did not send is None, never 0."""
+    np = pytest.importorskip('numpy')
+    from types import SimpleNamespace
+    from mt5trader import broker as broker_mod
+    from mt5trader.config import AccountConfig
+    full = np.array([(60, 1.5, 1.6, 1.4, 1.55, 37, 3, 0)],
+                    dtype=[('time', 'i8'), ('open', 'f8'), ('high', 'f8'),
+                           ('low', 'f8'), ('close', 'f8'),
+                           ('tick_volume', 'u8'), ('spread', 'i4'),
+                           ('real_volume', 'u8')])
+    bare = np.array([(60, 1.55, 3)], dtype=[('time', 'i8'),
+                                            ('close', 'f8'),
+                                            ('spread', 'i4')])
+    answer = {'rows': full}
+    fake = SimpleNamespace(
+        TIMEFRAME_M1=1,
+        copy_rates_from_pos=lambda symbol, frame, start, count:
+            answer['rows'],
+        symbol_info=lambda symbol: SimpleNamespace(point=0.01,
+                                                   visible=True),
+        symbol_select=lambda symbol, on: True,
+        last_error=lambda: (0, 'ok'))
+    monkeypatch.setattr(broker_mod, 'mt5', fake)
+    broker = broker_mod.BrokerSession(AccountConfig('LegA'))
+    [row] = broker.rates('XAUUSD', 1, 10)
+    assert row == {'time': 60, 'open': 1.5, 'close': 1.55, 'spread': 3,
+                   'point': 0.01, 'tick_volume': 37, 'real_volume': 0}
+    answer['rows'] = bare
+    [row] = broker.rates('XAUUSD', 1, 10)
+    assert row['open'] is None and row['tick_volume'] is None
+    assert row['real_volume'] is None and row['close'] == 1.55

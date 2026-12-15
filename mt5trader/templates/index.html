@@ -74,7 +74,7 @@
     <span id="link-badge" class="link unknown" title="Both accounts, and whether quotes are arriving">checking…</span>
     <button id="sound-toggle" class="tab" title="A blip when an order is placed, two rising notes when one fills, a low note when one is cancelled">Sound: on</button>
     <button id="keys-toggle" class="tab" title="Turn the one-key shortcuts (B, S, F, X…) off or on">Keys: on</button>
-    <button id="tidy" class="tab" title="Tile every window edge to edge, filling the screen: ladders on the left, the Algo windows with the Trading Monitor under them, charts down the right. Shift-click: back in a plain row.">Tidy</button>
+    <button id="tidy" class="tab" title="Tile every window edge to edge, filling the screen: ladders on the left, the Algo windows with the Trading Monitor under them, charts and calculators down the right (a second column rather than squeezed flat). With every ladder compact: one column per pair, the ladder on top and its Algo window under it. Wider than the screen, the desk scrolls sideways. Windows dragged near another snap to its edge. Shift-click: back in a plain row.">Tidy</button>
     <button id="open-settings" class="tab" title="Accounts, pairs and connection">Exchanges</button>
     <span id="loop-stat" class="stat" title="The coordinator's achieved loop interval, and how old this snapshot is">—</span>
     <button id="help" class="tab" title="Keyboard shortcuts (?)">?</button>
@@ -240,6 +240,12 @@
           <button type="button" data-tf="15">15m</button><button type="button" data-tf="60">1h</button><button type="button" data-tf="240">4h</button>
         </span>
         <span class="cw-size hint"></span>
+        <!-- Zoom and pan: the wheel over a chart zooms, a drag scrolls
+             back in time, a double-click returns to the latest. -->
+        <span class="cw-zoom" title="Zoom: the mouse wheel over a chart, or these. Drag a chart to scroll back in time; double-click it to come back to now.">
+          <button type="button" class="cw-zoom-in" title="Zoom in: fewer candles">+</button><button type="button" class="cw-zoom-out" title="Zoom out: more candles">&minus;</button><button type="button" class="cw-zoom-reset" title="Back to now, at the normal zoom">&#8634;</button>
+        </span>
+        <button type="button" class="cw-vp-toggle" title="Volume profile on the Spread chart: MT5&#8217;s TICK volume of both legs (how many price changes they had - activity, not contracts or money) at each spread price, over the candles shown. The darkest bar is where there was most (POC).">VP</button>
         <span class="cw-now"></span>
       </div>
       <div class="cw-card">
@@ -264,6 +270,56 @@
      STATISTICS, FILTERS. Filled from the engine's Algo block on every
      poll; nothing in it trades — the switch is on the ladder's title
      bar, and closing this window turns the Algo off. -->
+<!-- THE POSITION CALCULATOR, one per ladder: capital at risk for a
+     size, a stop and a target, at MT5's own margin for one spread and
+     this ladder's commission. Filled from the ladder's live prices, k
+     and lots; every input can be typed over. It works things out only -
+     nothing here sends an order. -->
+<template id="calc-template">
+  <section class="window calcwin">
+    <div class="titlebar">
+      <span class="swatch"></span>
+      <span class="title pc-pair"></span>
+      <span class="winbtns"><button class="winbtn close" title="Close the calculator">&times;</button></span>
+    </div>
+    <div class="pc-body">
+      <div class="pc-form">
+        <label title="Long: buy the spread, it wins when the spread rises. Short: sell it, it wins when the spread falls.">
+          <span>Side</span>
+          <select class="pc-side"><option value="BUY">Long (buy)</option><option value="SELL">Short (sell)</option></select></label>
+        <label title="How the size is given: in Qty (spreads, the ladder&#8217;s lots per Qty), as the TOTAL margin MT5 says both accounts tie up, or as the total value of both legs.">
+          <span>Size by</span>
+          <select class="pc-size-by"><option value="QTY">Qty</option><option value="MARGIN">Total margin $</option><option value="NOTIONAL">Position $</option></select></label>
+        <label><span class="pc-size-label">Qty</span>
+          <input class="pc-size" type="number" min="0" step="any"></label>
+        <label title="The spread the trade is entered at. Blank: the price now - the ask for a long, the bid for a short.">
+          <span>Entry</span>
+          <input class="pc-entry" type="number" step="any" placeholder="now"></label>
+        <label title="The spread level the stop is at.">
+          <span>Stop loss</span>
+          <input class="pc-sl" type="number" step="any" placeholder="level"></label>
+        <label title="The spread level the target is at.">
+          <span>Take profit</span>
+          <input class="pc-tp" type="number" step="any" placeholder="level"></label>
+        <label title="Commission for ONE spread&#8217;s round turn, both legs, both ends. Blank: this ladder&#8217;s own.">
+          <span>Commission / Qty $</span>
+          <input class="pc-comm" type="number" min="0" step="any" placeholder="ladder"></label>
+        <label title="The capital the risk is measured against. Blank: the equity of both accounts now.">
+          <span>Capital $</span>
+          <input class="pc-capital" type="number" min="0" step="any" placeholder="equity"></label>
+        <label title="The most of the capital one trade may lose at its stop, commission in: the calculator gives the size that risks exactly this.">
+          <span>Risk per trade %</span>
+          <input class="pc-risk" type="number" min="0" step="0.1" value="1"></label>
+        <label title="A move of leg B against leg A, in %, for the stress line: what the hedge loses if the two legs come apart that far.">
+          <span>Stress move %</span>
+          <input class="pc-stress" type="number" min="0" step="0.5" value="2"></label>
+      </div>
+      <div class="pc-out"></div>
+      <div class="pc-note hint">A calculation only &mdash; nothing here sends an order. k, lots, MT5&#8217;s margin and the commission are this ladder&#8217;s, live; type over any of them. No stop-out estimate: each leg&#8217;s account stops out on its own.</div>
+    </div>
+  </section>
+</template>
+
 <template id="algo-template">
   <section class="window algowin">
     <div class="titlebar">
@@ -317,7 +373,8 @@
         </span>
       </span>
       <button type="button" class="chart-btn" title="Open or close this ladder&#8217;s chart: the Algo&#8217;s z with its entry and stop lines, and the spread">Chart</button>
-      <span class="winbtns"><button class="winbtn ladder-cog" title="This ladder's own settings — mode, exit costs, carry, Algo">&#9881;</button><button class="winbtn close" title="Close this ladder">&times;</button></span>
+      <button type="button" class="calc-btn" title="Open or close this ladder&#8217;s position calculator: capital at risk for a size, a stop and a target, at MT5&#8217;s margin and this ladder&#8217;s commission">Calc</button>
+      <span class="winbtns"><button class="winbtn compact-btn" title="Compact: fold away the price ladder and the order rail - the spread figures stay on top, and each leg&#8217;s bid / ask, the position and its P&amp;L below. Click again to bring the ladder back (it is the same ladder: nothing about a click changes).">&#9644;</button><button class="winbtn ladder-cog" title="This ladder's own settings — mode, exit costs, carry, Algo">&#9881;</button><button class="winbtn close" title="Close this ladder">&times;</button></span>
     </div>
     <div class="quotestrip">
       <span class="netchg">—</span>

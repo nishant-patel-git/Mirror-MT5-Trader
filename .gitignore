@@ -9,6 +9,9 @@ chart.json
 chart.json.tmp
 chart_history.json
 chart_history.json.tmp
+# Where the screen's windows sit (GET/POST /api/layout) - per desk.
+screen_layout.json
+screen_layout.json.*.tmp
 
 # The command queue and its replies - runtime, one per machine, and
 # recreated on every start (start.py --commands / --results). status.json

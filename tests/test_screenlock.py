@@ -313,3 +313,25 @@ def test_control_the_formatter_it_uses_really_does_keep_the_digits():
     block = block[:block.index('\n  }')]
     assert 'toFixed(6)' in block, 'six decimals is what keeps 0.001'
     assert 'parseFloat' in block, 'and this is what drops the padding'
+
+
+def test_the_screen_layout_is_saved_without_unlocking_anything(app):
+    """Where the windows sit is saved by the page itself, a second after
+    a window moves. It is a preference, not trading: it goes through
+    while locked, and it neither unlocks the screen nor lets an order
+    through. The control: the order beside it is still refused."""
+    client = app.test_client()
+    client.post('/api/pin', json={'pin': '2468', 'again': '2468'})
+    saved = client.post('/api/layout', json={'layout': {'chart:X': {
+        'left': 4}}})
+    assert saved.status_code == 200
+    assert client.get('/api/layout').get_json()['layout'] == {
+        'chart:X': {'left': 4}}
+    assert client.get('/api/lock').get_json()['locked'] is True
+    assert client.post('/api/command', json={'kind': 'x'}).status_code == 423
+
+
+def test_the_screen_layout_is_an_object_or_nothing(app):
+    client = app.test_client()
+    assert client.post('/api/layout', json={'layout': [1]}).status_code == 400
+    assert client.get('/api/layout').get_json()['layout'] is None
